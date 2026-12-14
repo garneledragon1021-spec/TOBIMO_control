@@ -10,6 +10,7 @@ typedef struct {
 } ImuRaw;
 
 void board_init(void);
+void board_fault(void);
 uint32_t board_now(void);
 void board_watchdog(void);
 void board_read_inputs(BenchInputs *inputs, uint32_t counts[SIDE_COUNT]);

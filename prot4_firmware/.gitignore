@@ -1,1 +1,5 @@
 .pio/
+/Debug/
+/Release/
+/.settings/
+/.mxproject
