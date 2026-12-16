@@ -1,5 +1,6 @@
 #include "i2c.h"
 
+/* AS5601の起動設定とLSM9DS1のセンサ読み出しに使うI²C1。 */
 I2C_HandleTypeDef hi2c1;
 
 void MX_I2C1_Init(void)

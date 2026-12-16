@@ -1,5 +1,6 @@
 #include "el05.h"
 
+/* 脚QDD（EL05）専用の拡張CAN IDとペイロードの組み立て・解析。 */
 El05Frame el05_command(uint8_t type, uint8_t node)
 {
     return (El05Frame){.identifier = ((uint32_t)(type & 0x1f) << 24) |

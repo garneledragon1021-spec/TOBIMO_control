@@ -30,6 +30,7 @@ int main(void)
     MX_IWDG_Init();
 
     /* USER CODE BEGIN 2 */
+    /* 周辺機器初期化後、試験用の入出力とUARTコマンド処理を開始する。 */
     app_run();
     /* USER CODE END 2 */
 

@@ -15,19 +15,17 @@ typedef struct {
     uint16_t pin;
 } BoardPin;
 
-static DAC_HandleTypeDef *const wheel_dac[SIDE_COUNT] = {&hdac1, &hdac2};
-static TIM_HandleTypeDef *const encoder[SIDE_COUNT] = {&htim2, &htim4};
-static const BoardPin enable_pin[SIDE_COUNT] = {
+/* maxon EC車輪のDEC出力とA/B相タイマ。配列は左、右の順。 */
+static DAC_HandleTypeDef *const maxon_dac[SIDE_COUNT] = {&hdac1, &hdac2};
+static TIM_HandleTypeDef *const maxon_encoder[SIDE_COUNT] = {&htim2, &htim4};
+static const BoardPin maxon_enable_pin[SIDE_COUNT] = {
     {DEC_L_EN_GPIO_Port, DEC_L_EN_Pin}, {DEC_R_EN_GPIO_Port, DEC_R_EN_Pin},
 };
-static const BoardPin direction_pin[SIDE_COUNT] = {
+static const BoardPin maxon_direction_pin[SIDE_COUNT] = {
     {DEC_L_DIR_GPIO_Port, DEC_L_DIR_Pin}, {DEC_R_DIR_GPIO_Port, DEC_R_DIR_Pin},
 };
-static const BoardPin ready_pin[SIDE_COUNT] = {
-    {DEC_L_READY_GPIO_Port, DEC_L_READY_Pin}, {DEC_R_READY_GPIO_Port, DEC_R_READY_Pin},
-};
+/* 股関節サーボはTIM1 CH1（左）とCH2（右）で連続PWMを出力する。 */
 static const uint32_t servo_channel[SIDE_COUNT] = {TIM_CHANNEL_1, TIM_CHANNEL_2};
-static bool servo_running[SIDE_COUNT];
 static bool outputs_initialized;
 static uint16_t imu_address;
 static As5601Config as5601_config;
@@ -36,8 +34,10 @@ void board_fault(void)
 {
     __disable_irq();
     if (outputs_initialized) {
+        /* HALの異常時はDECを無効化し、TIM1の主出力を遮断する。 */
         for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-            HAL_GPIO_WritePin(enable_pin[side].port, enable_pin[side].pin, GPIO_PIN_RESET);
+            const BoardPin pin = maxon_enable_pin[side];
+            HAL_GPIO_WritePin(pin.port, pin.pin, GPIO_PIN_RESET);
         }
         htim1.Instance->BDTR &= ~TIM_BDTR_MOE;
     }
@@ -60,6 +60,7 @@ static bool imu_write(uint8_t address, uint8_t value)
 
 static void init_imu(void)
 {
+    /* LSM9DS1のアドレス候補を識別し、加速度とジャイロの読み出しを設定する。 */
     for (uint16_t address = 0x6a; address <= 0x6b; ++address) {
         uint8_t identity = 0;
         imu_address = address << 1;
@@ -75,12 +76,22 @@ static void init_imu(void)
 void board_init(void)
 {
     outputs_initialized = true;
+    /* AS5601のA/B分解能を設定してから、車輪のカウントを開始する。 */
     as5601_config = as5601_configure(&hi2c1);
     for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-        require_ok(HAL_DAC_SetValue(wheel_dac[side], DAC_CHANNEL_1, DAC_ALIGN_12B_R, 0));
-        require_ok(HAL_DAC_Start(wheel_dac[side], DAC_CHANNEL_1));
-        require_ok(HAL_TIM_Encoder_Start(encoder[side], TIM_CHANNEL_ALL));
+        require_ok(HAL_DAC_SetValue(maxon_dac[side], DAC_CHANNEL_1, DAC_ALIGN_12B_R, 0));
+        require_ok(HAL_DAC_Start(maxon_dac[side], DAC_CHANNEL_1));
+        require_ok(HAL_TIM_Encoder_Start(maxon_encoder[side], TIM_CHANNEL_ALL));
     }
+
+    /* 最初のPWM周期から90°を指令できるよう、開始前に両CCRの値を反映する。 */
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, SERVO_NEUTRAL_US);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, SERVO_NEUTRAL_US);
+    require_ok(HAL_TIM_GenerateEvent(&htim1, TIM_EVENTSOURCE_UPDATE));
+    require_ok(HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1));
+    require_ok(HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2));
+
+    /* FDCAN1は脚QDD（EL05）の拡張IDフレームを受信する。 */
     require_ok(HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_ACCEPT_IN_RX_FIFO0,
                                           FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE));
     require_ok(HAL_FDCAN_Start(&hfdcan1));
@@ -101,39 +112,32 @@ void board_read_inputs(BenchInputs *inputs, uint32_t counts[SIDE_COUNT])
 {
     inputs->interlock = HAL_GPIO_ReadPin(ARM_SW_GPIO_Port, ARM_SW_Pin) == GPIO_PIN_SET;
     for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-        inputs->ready[side] = HAL_GPIO_ReadPin(ready_pin[side].port, ready_pin[side].pin) == GPIO_PIN_SET;
-        counts[side] = __HAL_TIM_GET_COUNTER(encoder[side]);
+        counts[side] = __HAL_TIM_GET_COUNTER(maxon_encoder[side]);
     }
 }
 
 void board_apply(const BenchOutputs *outputs)
 {
     for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-        if (!outputs->wheel_enable[side]) {
-            HAL_GPIO_WritePin(enable_pin[side].port, enable_pin[side].pin, GPIO_PIN_RESET);
+        const BoardPin enable = maxon_enable_pin[side];
+        const BoardPin direction = maxon_direction_pin[side];
+
+        /* maxon ECのDECは停止時にEnableを先に下げ、起動時にDACの値を先に適用する。 */
+        if (!outputs->maxon_enable[side]) {
+            HAL_GPIO_WritePin(enable.port, enable.pin, GPIO_PIN_RESET);
         }
-        if (outputs->direction_valid[side]) {
-            HAL_GPIO_WritePin(direction_pin[side].port, direction_pin[side].pin,
-                              outputs->direction[side] ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        if (outputs->maxon_direction_valid[side]) {
+            HAL_GPIO_WritePin(direction.port, direction.pin,
+                              outputs->maxon_direction[side] ? GPIO_PIN_SET : GPIO_PIN_RESET);
         }
-        require_ok(HAL_DAC_SetValue(wheel_dac[side], DAC_CHANNEL_1, DAC_ALIGN_12B_R,
-                                   outputs->wheel_dac[side]));
-        if (outputs->wheel_enable[side]) {
-            HAL_GPIO_WritePin(enable_pin[side].port, enable_pin[side].pin, GPIO_PIN_SET);
+        require_ok(HAL_DAC_SetValue(maxon_dac[side], DAC_CHANNEL_1, DAC_ALIGN_12B_R,
+                                   outputs->maxon_dac[side]));
+        if (outputs->maxon_enable[side]) {
+            HAL_GPIO_WritePin(enable.port, enable.pin, GPIO_PIN_SET);
         }
 
-        uint16_t pulse = outputs->servo_pwm_us[side];
-        const uint32_t channel = servo_channel[side];
-        if (pulse && !servo_running[side]) {
-            __HAL_TIM_SET_COMPARE(&htim1, channel, pulse);
-            require_ok(HAL_TIM_GenerateEvent(&htim1, TIM_EVENTSOURCE_UPDATE));
-            require_ok(HAL_TIM_PWM_Start(&htim1, channel));
-            servo_running[side] = true;
-        } else if (!pulse && servo_running[side]) {
-            require_ok(HAL_TIM_PWM_Stop(&htim1, channel));
-            __HAL_TIM_SET_COMPARE(&htim1, channel, 0);
-            servo_running[side] = false;
-        }
+        /* サーボの周期を維持し、次の周期の先頭でパルス幅だけを切り替える。 */
+        __HAL_TIM_SET_COMPARE(&htim1, servo_channel[side], outputs->servo_pwm_us[side]);
     }
 }
 
@@ -169,6 +173,7 @@ void board_print_as5601_status(void)
 
 static bool imu_vector(uint8_t reg, int16_t values[3])
 {
+    /* LSM9DS1のXYZを、下位バイトから並ぶ符号付き16ビット値として読む。 */
     uint8_t bytes[6];
     if (HAL_I2C_Mem_Read(&hi2c1, imu_address, reg, I2C_MEMADD_SIZE_8BIT,
                         bytes, sizeof bytes, 5) != HAL_OK) {
@@ -187,6 +192,7 @@ bool board_read_imu(ImuRaw *imu)
 
 bool board_can_send(const El05Frame *frame)
 {
+    /* EL05 QDDは29ビット拡張IDのClassic CAN、ペイロードは8バイト。 */
     FDCAN_TxHeaderTypeDef header = {.Identifier = frame->identifier, .IdType = FDCAN_EXTENDED_ID,
         .TxFrameType = FDCAN_DATA_FRAME, .DataLength = FDCAN_DLC_BYTES_8,
         .ErrorStateIndicator = FDCAN_ESI_ACTIVE, .BitRateSwitch = FDCAN_BRS_OFF,

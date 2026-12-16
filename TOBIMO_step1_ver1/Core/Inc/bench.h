@@ -5,20 +5,24 @@
 #include <stdint.h>
 
 typedef enum { SIDE_LEFT, SIDE_RIGHT, SIDE_COUNT } Side;
-typedef enum { ACTION_NONE, ACTION_WHEEL, ACTION_SERVO, ACTION_QDD } Action;
+typedef enum { ACTION_NONE, ACTION_MAXON_EC, ACTION_SERVO, ACTION_QDD } Action;
+
+/* 股関節サーボの90°指令。実際の関節角はサーボホーンの取り付け位置で決まる。 */
+enum { SERVO_NEUTRAL_US = 1500 };
 
 typedef struct {
-    bool interlock;
-    bool ready[SIDE_COUNT];
-    bool stationary[SIDE_COUNT];
-    bool qdd_verified[SIDE_COUNT];
+    bool interlock;                     /* PC0の試験許可スイッチ */
+    bool maxon_stationary[SIDE_COUNT];  /* 車輪のA/Bカウントから判定した静止状態 */
+    bool qdd_verified[SIDE_COUNT];      /* EL05のモード、タイムアウト、CAN状態 */
 } BenchInputs;
 
 typedef struct {
-    bool wheel_enable[SIDE_COUNT];
-    bool direction[SIDE_COUNT];
-    bool direction_valid[SIDE_COUNT];
-    uint16_t wheel_dac[SIDE_COUNT];
+    /* maxon EC車輪へのDEC Module 50/5信号。DAC値は12ビット。 */
+    bool maxon_enable[SIDE_COUNT];
+    bool maxon_direction[SIDE_COUNT];
+    bool maxon_direction_valid[SIDE_COUNT];
+    uint16_t maxon_dac[SIDE_COUNT];
+    /* 股関節サーボのパルス幅 [µs] と、脚QDDのCANトルク指令 [mN·m]。 */
     uint16_t servo_pwm_us[SIDE_COUNT];
     int16_t qdd_millinewton_m[SIDE_COUNT];
 } BenchOutputs;
@@ -32,7 +36,7 @@ typedef struct {
     uint32_t started_at;
     uint32_t direction_at;
     bool direction_prepared;
-    bool wheel_running;
+    bool maxon_running;
 } Bench;
 
 bool bench_arm(Bench *bench, uint32_t now, bool interlock);

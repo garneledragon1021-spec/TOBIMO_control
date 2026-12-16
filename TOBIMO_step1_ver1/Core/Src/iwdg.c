@@ -1,5 +1,6 @@
 #include "iwdg.h"
 
+/* 制御ループがウォッチドッグを更新できなくなった場合にMCUをリセットする。 */
 IWDG_HandleTypeDef hiwdg;
 
 void MX_IWDG_Init(void)

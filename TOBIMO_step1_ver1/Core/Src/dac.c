@@ -1,5 +1,6 @@
 #include "dac.h"
 
+/* 左右のmaxon EC用DEC Module 50/5へ、車輪の電圧指令を出力する。 */
 DAC_HandleTypeDef hdac1;
 DAC_HandleTypeDef hdac2;
 

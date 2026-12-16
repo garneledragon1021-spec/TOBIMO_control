@@ -5,50 +5,53 @@
 #include <stdio.h>
 #include <string.h>
 
-static void wheel_interlocks_and_direction(void)
+static void maxon_interlock_and_direction(void)
 {
     Bench bench = {0};
     BenchInputs inputs = {0};
-    inputs.ready[SIDE_LEFT] = true;
-    inputs.stationary[SIDE_LEFT] = true;
+    inputs.maxon_stationary[SIDE_LEFT] = true;
     assert(!bench_arm(&bench, 0, inputs.interlock));
     inputs.interlock = true;
     assert(bench_arm(&bench, 0, true));
-    assert(bench_start(&bench, ACTION_WHEEL, SIDE_LEFT, -1, 10, &inputs));
+    assert(bench_start(&bench, ACTION_MAXON_EC, SIDE_LEFT, -1, 10, &inputs));
     assert(!bench_start(&bench, ACTION_SERVO, SIDE_RIGHT, 1, 10, &inputs));
     BenchOutputs out = bench_update(&bench, 10, &inputs);
-    assert(out.direction_valid[SIDE_LEFT] && !out.wheel_enable[SIDE_LEFT]);
+    assert(out.maxon_direction_valid[SIDE_LEFT] && !out.maxon_enable[SIDE_LEFT]);
     out = bench_update(&bench, 54, &inputs);
-    assert(out.direction[SIDE_LEFT] && !out.wheel_enable[SIDE_LEFT]);
-    assert(out.wheel_dac[SIDE_LEFT] == 0);
+    assert(out.maxon_direction[SIDE_LEFT] && !out.maxon_enable[SIDE_LEFT]);
+    assert(out.maxon_dac[SIDE_LEFT] == 0);
     out = bench_update(&bench, 55, &inputs);
-    assert(out.wheel_enable[SIDE_LEFT] && out.wheel_dac[SIDE_LEFT] == 700);
-    assert(!out.wheel_enable[SIDE_RIGHT]);
+    assert(out.maxon_enable[SIDE_LEFT] && out.maxon_dac[SIDE_LEFT] == 700);
+    assert(!out.maxon_enable[SIDE_RIGHT]);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
 
-    inputs.ready[SIDE_LEFT] = false;
+    /* 駆動後のカウント変化は正常。PC0を離すと即停止し、再ARMまで再開しない。 */
+    inputs.maxon_stationary[SIDE_LEFT] = false;
     out = bench_update(&bench, 56, &inputs);
-    assert(!out.wheel_enable[SIDE_LEFT] && out.wheel_dac[SIDE_LEFT] == 0);
-    inputs.ready[SIDE_LEFT] = true;
+    assert(out.maxon_enable[SIDE_LEFT]);
+    inputs.interlock = false;
     out = bench_update(&bench, 57, &inputs);
-    assert(!out.wheel_enable[SIDE_LEFT]);
+    assert(!out.maxon_enable[SIDE_LEFT] && out.maxon_dac[SIDE_LEFT] == 0);
+    inputs.interlock = true;
+    out = bench_update(&bench, 58, &inputs);
+    assert(!out.maxon_enable[SIDE_LEFT]);
 }
 
 static void expiry_and_stationary_start(void)
 {
     Bench bench = {0};
     BenchInputs inputs = {.interlock = true};
-    inputs.ready[SIDE_RIGHT] = true;
     assert(bench_arm(&bench, UINT32_MAX - 1, true));
-    assert(!bench_start(&bench, ACTION_WHEEL, SIDE_RIGHT, 1, 1, &inputs));
-    inputs.stationary[SIDE_RIGHT] = true;
-    assert(bench_start(&bench, ACTION_WHEEL, SIDE_RIGHT, 1, 1, &inputs));
+    assert(!bench_start(&bench, ACTION_MAXON_EC, SIDE_RIGHT, 1, 1, &inputs));
+    inputs.maxon_stationary[SIDE_RIGHT] = true;
+    assert(bench_start(&bench, ACTION_MAXON_EC, SIDE_RIGHT, 1, 1, &inputs));
     BenchOutputs out = bench_update(&bench, 1, &inputs);
-    assert(!out.wheel_enable[SIDE_RIGHT]);
+    assert(!out.maxon_enable[SIDE_RIGHT]);
     out = bench_update(&bench, 46, &inputs);
-    assert(out.wheel_enable[SIDE_RIGHT]);
+    assert(out.maxon_enable[SIDE_RIGHT]);
     out = bench_update(&bench, 196, &inputs);
-    assert(!out.wheel_enable[SIDE_RIGHT]);
-    assert(!bench_start(&bench, ACTION_WHEEL, SIDE_RIGHT, 1, 197, &inputs));
+    assert(!out.maxon_enable[SIDE_RIGHT]);
+    assert(!bench_start(&bench, ACTION_MAXON_EC, SIDE_RIGHT, 1, 197, &inputs));
     assert(bench_arm(&bench, 500, true));
     assert(!bench_start(&bench, ACTION_SERVO, SIDE_RIGHT, 1, 5500, &inputs));
 }
@@ -56,14 +59,14 @@ static void expiry_and_stationary_start(void)
 static void late_update_still_settles_direction(void)
 {
     Bench bench = {0};
-    BenchInputs inputs = {.interlock = true, .ready = {true}, .stationary = {true}};
+    BenchInputs inputs = {.interlock = true, .maxon_stationary = {true}};
     assert(bench_arm(&bench, 0, true));
-    assert(bench_start(&bench, ACTION_WHEEL, SIDE_LEFT, -1, 1, &inputs));
+    assert(bench_start(&bench, ACTION_MAXON_EC, SIDE_LEFT, -1, 1, &inputs));
     BenchOutputs out = bench_update(&bench, 51, &inputs);
-    assert(out.direction_valid[SIDE_LEFT] && !out.wheel_enable[SIDE_LEFT]);
-    inputs.stationary[SIDE_LEFT] = false;
+    assert(out.maxon_direction_valid[SIDE_LEFT] && !out.maxon_enable[SIDE_LEFT]);
+    inputs.maxon_stationary[SIDE_LEFT] = false;
     out = bench_update(&bench, 96, &inputs);
-    assert(!out.wheel_enable[SIDE_LEFT] && !out.direction_valid[SIDE_LEFT]);
+    assert(!out.maxon_enable[SIDE_LEFT] && !out.maxon_direction_valid[SIDE_LEFT]);
 }
 
 static void servo_and_qdd_require_explicit_arm(void)
@@ -76,17 +79,44 @@ static void servo_and_qdd_require_explicit_arm(void)
     assert(bench_start(&bench, ACTION_QDD, SIDE_LEFT, 1, 11, &inputs));
     BenchOutputs out = bench_update(&bench, 12, &inputs);
     assert(out.qdd_millinewton_m[SIDE_LEFT] == 120);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
     inputs.interlock = false;
     out = bench_update(&bench, 13, &inputs);
     assert(out.qdd_millinewton_m[SIDE_LEFT] == 0);
     inputs.interlock = true;
+    assert(!bench_start(&bench, ACTION_SERVO, SIDE_RIGHT, -1, 14, &inputs));
     assert(bench_arm(&bench, 14, true));
     assert(bench_start(&bench, ACTION_SERVO, SIDE_RIGHT, -1, 15, &inputs));
     out = bench_update(&bench, 15, &inputs);
-    assert(out.servo_pwm_us[SIDE_RIGHT] == 1475);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1475);
     bench_stop(&bench);
     out = bench_update(&bench, 16, &inputs);
-    assert(out.servo_pwm_us[SIDE_RIGHT] == 0);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
+}
+
+static void servo_centers_at_start_timeout_and_interlock_release(void)
+{
+    Bench bench = {0};
+    BenchInputs inputs = {0};
+    BenchOutputs out = bench_update(&bench, 0, &inputs);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
+
+    inputs.interlock = true;
+    assert(bench_arm(&bench, 1, true));
+    assert(bench_start(&bench, ACTION_SERVO, SIDE_LEFT, 1, 2, &inputs));
+    out = bench_update(&bench, 201, &inputs);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1525 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
+    out = bench_update(&bench, 202, &inputs);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
+    assert(!bench_start(&bench, ACTION_SERVO, SIDE_LEFT, -1, 203, &inputs));
+
+    assert(bench_arm(&bench, 203, true));
+    assert(bench_start(&bench, ACTION_SERVO, SIDE_LEFT, -1, 204, &inputs));
+    out = bench_update(&bench, 204, &inputs);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1475);
+    inputs.interlock = false;
+    out = bench_update(&bench, 205, &inputs);
+    assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
 }
 
 static void el05_extended_frames(void)
@@ -110,10 +140,11 @@ static void el05_extended_frames(void)
 
 int main(void)
 {
-    wheel_interlocks_and_direction();
+    maxon_interlock_and_direction();
     expiry_and_stationary_start();
     late_update_still_settles_direction();
     servo_and_qdd_require_explicit_arm();
+    servo_centers_at_start_timeout_and_interlock_release();
     el05_extended_frames();
-    puts("5 bench and EL05 tests passed");
+    puts("6 bench and EL05 tests passed");
 }

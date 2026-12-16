@@ -1,5 +1,6 @@
 #include "usart.h"
 
+/* ST-LINK仮想COM経由でPCとコマンド・状態をやり取りするUSART2。 */
 UART_HandleTypeDef huart2;
 
 void MX_USART2_UART_Init(void)

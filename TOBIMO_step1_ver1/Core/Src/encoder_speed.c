@@ -1,5 +1,6 @@
 #include "encoder_speed.h"
 
+/* maxon EC車輪のモーター軸RPMを、A/B相カウントの20 ms窓から求める。 */
 enum { ENCODER_WINDOW_MS = 20 };
 
 void encoder_speed_init(EncoderSpeed *speed, uint16_t counts_per_rev, uint32_t counter_mask,

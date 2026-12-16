@@ -1,5 +1,6 @@
 #include "fdcan.h"
 
+/* 左右の脚QDD（EL05）とのClassic CAN通信。PCLK1が16 MHzのとき1 Mbps。 */
 FDCAN_HandleTypeDef hfdcan1;
 
 void MX_FDCAN1_Init(void)

@@ -6,6 +6,7 @@ TIM_HandleTypeDef htim4;
 
 static void init_encoder_timer(TIM_HandleTypeDef *timer, TIM_TypeDef *instance, uint32_t period)
 {
+    /* maxon ECのA/B相を両方カウントする。左TIM2は32ビット、右TIM4は16ビット。 */
     timer->Instance = instance;
     timer->Init = (TIM_Base_InitTypeDef){.CounterMode = TIM_COUNTERMODE_UP, .Period = period};
     const TIM_Encoder_InitTypeDef input = {
@@ -22,11 +23,13 @@ static void init_encoder_timer(TIM_HandleTypeDef *timer, TIM_TypeDef *instance, 
 
 void MX_TIM1_Init(void)
 {
+    /* 股関節サーボ用。16 MHzを16分周して1 µs/カウント、20 ms周期にする。 */
     htim1.Instance = TIM1;
     htim1.Init = (TIM_Base_InitTypeDef){
         .Prescaler = 15, .CounterMode = TIM_COUNTERMODE_UP, .Period = 19999,
     };
     const TIM_OC_InitTypeDef pwm = {.OCMode = TIM_OCMODE_PWM1, .OCPolarity = TIM_OCPOLARITY_HIGH};
+    /* board_initで90°の比較値を反映してから、左右のPWMを開始する。 */
     if (HAL_TIM_PWM_Init(&htim1) != HAL_OK ||
         HAL_TIM_PWM_ConfigChannel(&htim1, &pwm, TIM_CHANNEL_1) != HAL_OK ||
         HAL_TIM_PWM_ConfigChannel(&htim1, &pwm, TIM_CHANNEL_2) != HAL_OK) {

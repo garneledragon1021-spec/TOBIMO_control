@@ -1,5 +1,6 @@
 #include "as5601.h"
 
+/* maxon ECの回転計測用AS5601。ABNの揮発設定を起動ごとに確認する。 */
 enum {
     AS5601_I2C_ADDRESS = 0x36 << 1,  /* STM32 HAL expects a shifted address. */
     AS5601_ABN_REGISTER = 0x09,
