@@ -56,7 +56,7 @@ bool bench_start(Bench *bench, Action action, Side side, int sign, uint32_t now,
 
 BenchOutputs bench_update(Bench *bench, uint32_t now, const BenchInputs *inputs)
 {
-    /* 待機・停止時は両サーボを90°へ戻し、maxon ECとQDDの駆動指令をゼロにする。 */
+    /* 待機・停止時は両サーボを90°へ戻し、maxon ECとQDDの試験要求をゼロにする。 */
     BenchOutputs output = {.servo_pwm_us = {SERVO_NEUTRAL_US, SERVO_NEUTRAL_US}};
     if (!inputs->interlock || (bench->armed && now - bench->armed_at >= ARM_MS)) {
         bench_stop(bench);
@@ -94,7 +94,7 @@ BenchOutputs bench_update(Bench *bench, uint32_t now, const BenchInputs *inputs)
     case ACTION_QDD:
         /* EL05のCAN状態を確認できる間だけ、脚の速度指令を出す。 */
         if (elapsed < QDD_PULSE_MS && inputs->qdd_verified[side]) {
-            output.qdd_speed_rad_s[side] = QDD_TEST_SPEED_RAD_S * (float)bench->sign;
+            output.qdd_jog_sign[side] = (int8_t)bench->sign;
             return output;
         }
         break;

@@ -34,11 +34,11 @@ AS5601は2台とも同じI²Cアドレス0x36です。起動時にABNレジス�
 
 ## ID、エンコーダ、試験値の設定
 
-[Core/Inc/robot_config.h](../../TOBIMO_step1_ver2/Core/Inc/robot_config.h) に左右別の設定を集約しています。`QDD_LEFT_CAN_ID`、`QDD_RIGHT_CAN_ID` を実機のIDに合わせて記入して再ビルドします。初期値の `0x00` は未設定、ホストIDは `0xFD` です。ZIPでの単体試験に使われたモーターIDは `0x06` でした。左右の同一IDやホストIDとの競合はコンパイル時に検出します。
+[Core/Inc/robot_config.h](../../TOBIMO_step1_ver2/Core/Inc/robot_config.h) に左右別の設定を集約しています。`QDD_LEFT_CAN_ID`、`QDD_RIGHT_CAN_ID` を実機のIDに合わせて記入して再ビルドします。左の初期値は `0x06`、右の初期値は `0x00`（未設定）、ホストIDは `0xFD` です。ZIPでの単体試験に使われたモーターIDは `0x06` でした。左右の同一IDやホストIDとの競合はコンパイル時に検出します。
 
 `MAXON_LEFT_ENCODER_CPR` / `MAXON_RIGHT_ENCODER_CPR` はABN=0x08の2048カウント/回転を初期値としています。実機で1回転のカウント数を左右別に確認してください。`CPR L 2048` のようにUART経由でも変更できます。
 
-QDDの試験はZIPの速度モード（`run_mode=2`）とType 0x12のパラメータ書き込みを利用します。初期の試験速度は±1.0 rad/s、速度モードの電流上限設定は1.0 A、CANタイムアウトは100 msです。試験台で確認するための値として `robot_config.h` に明示しています。 [EL05取扱説明書](https://files.seeedstudio.com/products/RobStride/Product%20Literature/EL05/EL05User%20Manual251112.pdf) · [RobStrideパラメータ定義](https://github.com/RobStride/Python_Sample/blob/main/robstride_dynamics/protocol.py)
+QDDの試験はCSP位置モード（run_mode=5）です。[main.c](../../TOBIMO_step1_ver2/Core/Src/main.c) の RobStride_SetCSPJog で、モーターID、1回の移動幅（0.03 rad）、速度上限（0.50 rad/s）、電流上限（1.00 A）を左右別に登録します。起動時にQDDは駆動しません。CANタイムアウトは100 msです。 [EL05取扱説明書](https://files.seeedstudio.com/products/RobStride/Product%20Literature/EL05/EL05User%20Manual251112.pdf) · [RobStrideパラメータ定義](https://github.com/RobStride/Python_Sample/blob/main/robstride_dynamics/protocol.py)
 
 ## UARTコマンド
 
@@ -46,15 +46,15 @@ Tera TermでLPUART1の仮想COMポートを115200 bps・8N1で開きます。
 
 | 指令 | 動作 |
 |---|---|
-| `STATUS` | 左右のカウント、RPM、QDD ID・速度モード・電流設定確認、CANタイムアウト、AS5601共通書き込み結果、IMU |
-| `QCFG L` / `QCFG R` | PC0を押した状態で対象QDDの停止、速度モード、電流上限、通信タイムアウト、速度ゼロを書き込む |
+| `STATUS` | 左右のカウント、RPM、QDD ID・CSPモード・速度上限・電流上限の確認、CANタイムアウト、AS5601共通書き込み結果、IMU |
+| `QCFG L` / `QCFG R` | PC0を押した状態で対象QDDの停止、CSPモード、電流上限、通信タイムアウト、速度上限を書き込む |
 | `ARM` | PC0を押している間、5秒以内の1回の試験指令を許可 |
 | `WL+` / `WL-`、`WR+` / `WR-` | maxon ECの車輪電圧指令を最大150 ms出す |
 | `SL+` / `SL-`、`SR+` / `SR-` | サーボの1500 µs（90°相当）を最大200 msだけ2500 / 500 µsへ変更する |
-| `QL+` / `QL-`、`QR+` / `QR-` | QDD設定の読み戻しが成功した側に、最大120 msの速度試験指令を出す |
-| `STOP` / Esc | 車輪Enableを下げる。サーボは1500 µsに戻る。駆動中のQDDは保留速度フレームを取り消し、停止フレームを送る |
+| `QL+` / `QL-`、`QR+` / `QR-` | QDD設定の読み戻しが成功した側に、現在位置から正負の移動幅を加えた目標位置を指令する（開始処理を含め最大120 ms） |
+| `STOP` / Esc | 車輪Enableを下げる。サーボは1500 µsに戻る。駆動中のQDDは保留位置フレームを取り消し、停止フレームを送る |
 
-QDDの使用時は先に該当する `QCFG` を実行し、`STATUS` の左右の `QDD_OK` が対象側で1になったことを確認します。速度ゼロを送った後にEnableし、応答を受けた上で試験速度を書き込みます。サーボとmaxon ECはQDDのCAN ID設定とは独立して試験できます。サーボは通常の待機時にも左右とも50 Hz、1500 µsを出力します。
+QDDの使用時は先に該当する `QCFG` を実行し、`STATUS` の左右の `QDD_OK` が対象側で1になったことを確認します。PC0を押したままARMを入力し、5秒以内にQL+などの試験指令を送ります。現在位置（0x7019）を読み取って目標位置（0x7016）に設定し、Enableへの応答を確認後、速度上限（0x7017）を再設定して一定の目標位置を送ります。STATUSのQDD_LASTで直近の処理結果を確認できます。サーボとmaxon ECはQDDのCAN ID設定とは独立して試験できます。サーボは通常の待機時にも左右とも50 Hz、1500 µsを出力します。
 
 サーボの試験パルス幅は提供ZIPの振幅1000 µsを採用しました。これはFT5325Mの仕様上の信号範囲の両端に相当します。関節の可動域に応じて `SERVO_JOG_OFFSET_US` を調整できます。 [FT5325M仕様書](https://akizukidenshi.com/goodsaffix/ft5325m_20250613.pdf#page=8)
 

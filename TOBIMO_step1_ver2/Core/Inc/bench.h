@@ -22,9 +22,9 @@ typedef struct {
     bool maxon_direction[SIDE_COUNT];
     bool maxon_direction_valid[SIDE_COUNT];
     uint16_t maxon_dac[SIDE_COUNT];
-    /* 股関節サーボのパルス幅 [µs] と、脚QDDのCAN速度指令 [rad/s]。 */
+    /* 股関節サーボのパルス幅 [µs] と、脚QDDのCSP試験方向（-1/0/+1） [rad/s]。 */
     uint16_t servo_pwm_us[SIDE_COUNT];
-    float qdd_speed_rad_s[SIDE_COUNT];
+    int8_t qdd_jog_sign[SIDE_COUNT];
 } BenchOutputs;
 
 typedef struct {

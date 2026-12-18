@@ -78,11 +78,11 @@ static void servo_and_qdd_require_explicit_arm(void)
     inputs.qdd_verified[SIDE_LEFT] = true;
     assert(bench_start(&bench, ACTION_QDD, SIDE_LEFT, 1, 11, &inputs));
     BenchOutputs out = bench_update(&bench, 12, &inputs);
-    assert(out.qdd_speed_rad_s[SIDE_LEFT] == 1.0f);
+    assert(out.qdd_jog_sign[SIDE_LEFT] == 1);
     assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
     inputs.interlock = false;
     out = bench_update(&bench, 13, &inputs);
-    assert(out.qdd_speed_rad_s[SIDE_LEFT] == 0.0f);
+    assert(out.qdd_jog_sign[SIDE_LEFT] == 0);
     inputs.interlock = true;
     assert(!bench_start(&bench, ACTION_SERVO, SIDE_RIGHT, -1, 14, &inputs));
     assert(bench_arm(&bench, 14, true));
@@ -119,32 +119,42 @@ static void servo_centers_at_start_timeout_and_interlock_release(void)
     assert(out.servo_pwm_us[SIDE_LEFT] == 1500 && out.servo_pwm_us[SIDE_RIGHT] == 1500);
 }
 
+/* 送信直前の宛先、通信種別、8バイトのデータを記録する。 */
+static El05Frame sent;
+bool RobStride_SendFrame(uint8_t motor_id, uint8_t type, const uint8_t data[8])
+{
+    sent.identifier = ((uint32_t)type << 24) | ((uint32_t)QDD_HOST_CAN_ID << 8) | motor_id;
+    memcpy(sent.data, data, 8);
+    return true;
+}
+
 static void el05_extended_frames(void)
 {
-    El05Frame stop = el05_command(4, 2);
-    assert(stop.identifier == 0x0400FD02);
     const uint8_t zeros[8] = {0};
-    assert(memcmp(stop.data, zeros, sizeof zeros) == 0);
-    /* ZIPで確認されたID=6、Type 0x12、run_mode=2の送信内容。 */
-    const El05Frame mode = el05_write_u8(6, EL05_MODE_REGISTER, EL05_SPEED_MODE);
-    const uint8_t mode_data[8] = {0x05, 0x70, 0, 0, 2, 0, 0, 0};
-    assert(mode.identifier == 0x1200FD06 && memcmp(mode.data, mode_data, 8) == 0);
-    const El05Frame speed = el05_write_float(7, EL05_SPEED_REGISTER, 45.0f);
-    const uint8_t speed_data[8] = {0x0A, 0x70, 0, 0, 0, 0, 0x34, 0x42};
-    assert(speed.identifier == 0x1200FD07 && memcmp(speed.data, speed_data, 8) == 0);
-    const El05Frame current = el05_write_float(6, EL05_CURRENT_LIMIT_REGISTER, 10.0f);
-    const uint8_t current_data[8] = {0x18, 0x70, 0, 0, 0, 0, 0x20, 0x41};
-    assert(current.identifier == 0x1200FD06 && memcmp(current.data, current_data, 8) == 0);
-    const El05Frame timeout = el05_write_u32(7, EL05_TIMEOUT_REGISTER, 2000);
+    const uint8_t mode_data[8] = {0x05, 0x70, 0, 0, 5};
+    const uint8_t position_data[8] = {0x16, 0x70, 0, 0, 0, 0, 0x80, 0x3F};
+    const uint8_t speed_data[8] = {0x17, 0x70, 0, 0, 0, 0, 0, 0x3F};
+    const uint8_t current_data[8] = {0x18, 0x70, 0, 0, 0, 0, 0x80, 0x3F};
     const uint8_t timeout_data[8] = {0x28, 0x70, 0, 0, 0xD0, 0x07, 0, 0};
-    assert(timeout.identifier == 0x1200FD07 && memcmp(timeout.data, timeout_data, 8) == 0);
-    El05Frame read = el05_read(1, 0x7028);
-    assert(read.identifier == 0x1100FD01);
-    assert(read.data[0] == 0x28 && read.data[1] == 0x70);
+    assert(RobStride_Stop(2));
+    assert(sent.identifier == 0x0400FD02 && memcmp(sent.data, zeros, 8) == 0);
+    assert(RobStride_WriteParamU8(6, EL05_MODE_REGISTER, EL05_CSP_MODE));
+    assert(sent.identifier == 0x1200FD06 && memcmp(sent.data, mode_data, 8) == 0);
+    assert(RobStride_SetPositionCSP(7, 1.0f));
+    assert(sent.identifier == 0x1200FD07 && memcmp(sent.data, position_data, 8) == 0);
+    assert(RobStride_WriteParamFloat(7, EL05_SPEED_LIMIT_REGISTER, 0.5f));
+    assert(sent.identifier == 0x1200FD07 && memcmp(sent.data, speed_data, 8) == 0);
+    assert(RobStride_WriteParamFloat(6, EL05_CURRENT_LIMIT_REGISTER, 1.0f));
+    assert(sent.identifier == 0x1200FD06 && memcmp(sent.data, current_data, 8) == 0);
+    assert(RobStride_WriteParamU32(7, EL05_TIMEOUT_REGISTER, 2000));
+    assert(sent.identifier == 0x1200FD07 && memcmp(sent.data, timeout_data, 8) == 0);
+    assert(RobStride_ReadParam(1, 0x7028));
+    assert(sent.identifier == 0x1100FD01);
+    assert(sent.data[0] == 0x28 && sent.data[1] == 0x70);
     El05Frame reply = {.identifier = 0x110001FD, .data = {0x28, 0x70, 0, 0, 0xB8, 0x0B}};
     uint32_t value = 0;
-    assert(el05_read_reply(&reply, 1, 0x7028, &value) && value == 3000);
-    assert(!el05_read_reply(&reply, 2, 0x7028, &value));
+    assert(RobStride_ReadReply(&reply, 1, 0x7028, &value) && value == 3000);
+    assert(!RobStride_ReadReply(&reply, 2, 0x7028, &value));
 }
 
 int main(void)

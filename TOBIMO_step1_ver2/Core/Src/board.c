@@ -242,9 +242,19 @@ bool board_read_imu(ImuRaw *imu)
     return imu_address && imu_vector(0x18, imu->gyro) && imu_vector(0x28, imu->accel);
 }
 
-bool board_can_send(const El05Frame *frame)
+/* 添付版の29ビット拡張ID。下位8ビットだけを左右の送信先で切り替える。 */
+static uint32_t RobStride_MakeExtId(uint8_t comm_type, uint16_t host_id, uint8_t motor_id)
 {
-    /* ZIPのRobStride_SendFrameと同じ設定。送信保留を1フレームに制限する。 */
+    return ((uint32_t)(comm_type & 0x1fu) << 24) | ((uint32_t)host_id << 8) | motor_id;
+}
+
+bool RobStride_SendFrame(uint8_t motor_id, uint8_t comm_type, const uint8_t data[8])
+{
+    if (!motor_id || (motor_id != QDD_LEFT_CAN_ID && motor_id != QDD_RIGHT_CAN_ID) ||
+        !data || comm_type > 0x1fu) {
+        return false;
+    }
+    /* 自動再送時にも前回の指令を追跡し、停止前にキャンセルできるようにする。 */
     if (can_pending_buffer &&
         HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, can_pending_buffer)) {
         if (HAL_GetTick() - can_pending_at >= 10u) {
@@ -252,14 +262,19 @@ bool board_can_send(const El05Frame *frame)
         }
         return false;
     }
-    FDCAN_TxHeaderTypeDef header = {.Identifier = frame->identifier, .IdType = FDCAN_EXTENDED_ID,
-        .TxFrameType = FDCAN_DATA_FRAME, .DataLength = FDCAN_DLC_BYTES_8,
-        .ErrorStateIndicator = FDCAN_ESI_ACTIVE, .BitRateSwitch = FDCAN_BRS_OFF,
-        .FDFormat = FDCAN_CLASSIC_CAN, .TxEventFifoControl = FDCAN_NO_TX_EVENTS,
-        .MessageMarker = 0};
-    uint8_t data[8];
-    memcpy(data, frame->data, sizeof data);
-    if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &header, data) != HAL_OK) {
+    FDCAN_TxHeaderTypeDef fdcan1TxHeader = {0};
+    fdcan1TxHeader.Identifier = RobStride_MakeExtId(comm_type, QDD_HOST_CAN_ID, motor_id);
+    fdcan1TxHeader.IdType = FDCAN_EXTENDED_ID;
+    fdcan1TxHeader.TxFrameType = FDCAN_DATA_FRAME;
+    fdcan1TxHeader.DataLength = FDCAN_DLC_BYTES_8;
+    fdcan1TxHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    fdcan1TxHeader.BitRateSwitch = FDCAN_BRS_OFF;
+    fdcan1TxHeader.FDFormat = FDCAN_CLASSIC_CAN;
+    fdcan1TxHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    fdcan1TxHeader.MessageMarker = 0;
+    uint8_t bytes[8];
+    memcpy(bytes, data, sizeof bytes);
+    if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &fdcan1TxHeader, bytes) != HAL_OK) {
         return false;
     }
     can_pending_buffer = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&hfdcan1);
@@ -269,7 +284,7 @@ bool board_can_send(const El05Frame *frame)
 
 void board_can_cancel_pending(void)
 {
-    /* 自動再送が有効なので、停止時は古い速度指令が残らないよう取り消す。 */
+    /* 自動再送が有効なので、停止時は古い位置指令が残らないよう取り消す。 */
     if (can_pending_buffer &&
         HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, can_pending_buffer)) {
         (void)HAL_FDCAN_AbortTxRequest(&hfdcan1, can_pending_buffer);

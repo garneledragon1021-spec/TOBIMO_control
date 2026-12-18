@@ -10,6 +10,9 @@
 /* Firmwareのapp_runをCANとUARTの模擬ボードに接続する。実機は駆動しない。 */
 typedef struct {
     uint8_t mode;
+    uint32_t speed_bits;
+    bool preloaded;
+    unsigned enables;
     uint32_t timeout;
     uint32_t current_bits;
     bool enabled;
@@ -23,6 +26,12 @@ static MockMotor motors[SIDE_COUNT];
 static El05Frame replies[32];
 static unsigned read_at, write_at, tx_count;
 static uint32_t now;
+/* 引数0〜7で模擬ボードの動作を選択する。省略時は正常動作。 */
+enum {
+    NORMAL, NO_POSITION, NAN_POSITION, WRONG_MODE, NO_ENABLE_REPLY,
+    POSITION_TX_ERROR, SWITCH_RELEASE, WRONG_SPEED_LIMIT
+};
+static int scenario;
 static jmp_buf finished;
 static char console[2048];
 
@@ -46,7 +55,7 @@ void board_watchdog(void)
 }
 void board_read_inputs(BenchInputs *inputs, WheelFeedback feedback[SIDE_COUNT])
 {
-    inputs->interlock = true;
+    inputs->interlock = scenario != SWITCH_RELEASE || now < 502;
     memset(feedback, 0, sizeof(*feedback) * SIDE_COUNT);
 }
 void board_reset_encoder_speed(Side side, uint16_t cpr) { (void)side; (void)cpr; }
@@ -81,8 +90,13 @@ bool board_read_imu(ImuRaw *imu) { (void)imu; return false; }
 bool board_can_healthy(void) { return true; }
 void board_can_cancel_pending(void) {}
 
-bool board_can_send(const El05Frame *frame)
+bool RobStride_SendFrame(uint8_t id, uint8_t comm_type, const uint8_t data[8])
 {
+    El05Frame input = {0};
+    input.identifier = ((uint32_t)comm_type << 24) | ((uint32_t)QDD_HOST_CAN_ID<<8) | id;
+    memcpy(input.data,data,8);
+    const El05Frame *frame=&input;
+    assert(!data[2] && !data[3]);
     ++tx_count;
     const uint8_t node = (uint8_t)frame->identifier;
     const unsigned side = node == node_ids[SIDE_LEFT] ? SIDE_LEFT : SIDE_RIGHT;
@@ -98,8 +112,17 @@ bool board_can_send(const El05Frame *frame)
         reply.identifier = ((uint32_t)EL05_COMM_READ << 24) | ((uint32_t)node << 8) | QDD_HOST_CAN_ID;
         reply.data[0] = frame->data[0];
         reply.data[1] = frame->data[1];
-        value = reg == EL05_MODE_REGISTER ? motor->mode :
-                reg == EL05_TIMEOUT_REGISTER ? motor->timeout : motor->current_bits;
+        switch(reg) {
+        case EL05_MODE_REGISTER: value = scenario == WRONG_MODE ? 2 : motor->mode; break;
+        case EL05_CURRENT_LIMIT_REGISTER: value = motor->current_bits; break;
+        case EL05_TIMEOUT_REGISTER: value = motor->timeout; break;
+        case EL05_SPEED_LIMIT_REGISTER: value = scenario == WRONG_SPEED_LIMIT ? 0 : motor->speed_bits; break;
+        case EL05_MECH_POS_REGISTER:
+          if (scenario == NO_POSITION) return true;
+          value = scenario == NAN_POSITION ? 0x7fc00000u : 0x3f800000u;
+          break;
+        default: assert(false);
+        }
         for (unsigned i = 0; i < 4; ++i) {
             reply.data[4 + i] = (uint8_t)(value >> (8u * i));
         }
@@ -108,7 +131,9 @@ bool board_can_send(const El05Frame *frame)
             motor->enabled = false;
             ++motor->stops;
         } else if (type == EL05_COMM_ENABLE) {
-            assert(motor->configured);
+            assert(motor->configured && motor->preloaded);
+            motor->enables++;
+            if (scenario == NO_ENABLE_REPLY) return true;
             motor->enabled = true;
         } else {
             assert(type == EL05_COMM_WRITE);
@@ -116,17 +141,25 @@ bool board_can_send(const El05Frame *frame)
             case EL05_MODE_REGISTER: motor->mode = (uint8_t)value; break;
             case EL05_TIMEOUT_REGISTER: motor->timeout = value; break;
             case EL05_CURRENT_LIMIT_REGISTER: motor->current_bits = value; break;
-            case EL05_SPEED_REGISTER:
-                if (value) {
-                    assert(motor->enabled);
-                    assert(value == (side == SIDE_LEFT ? 0x3f800000u : 0xbf800000u));
-                    ++motor->moves;
+            case EL05_SPEED_LIMIT_REGISTER:
+                assert(value==0x3f000000u);
+                motor->speed_bits=value;
+                motor->configured = motor->mode==5 && motor->current_bits==0x3f800000u && motor->timeout==2000;
+                break;
+            case EL05_POSITION_REGISTER: {
+                float target;
+                memcpy(&target,&value,sizeof target);
+                if(!motor->enabled) {
+                    assert(target==1.0f);
+                    motor->preloaded=true;
                 } else {
-                    motor->configured = motor->mode == EL05_SPEED_MODE &&
-                                        motor->timeout == QDD_TEST_TIMEOUT_TICKS &&
-                                        motor->current_bits == 0x3f800000u;
+                    assert(target == (side==0 ? 1.03f : 0.97f));
+                    if(scenario == POSITION_TX_ERROR) return false;
+                    assert(scenario != SWITCH_RELEASE || now < 502);
+                    ++motor->moves;
                 }
                 break;
+            }
             default: assert(false);
             }
         }
@@ -147,20 +180,36 @@ bool board_can_receive(El05Frame *frame)
     return true;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    if (setjmp(finished) == 0) {
+    scenario = argc > 1 ? argv[1][0] - '0' : NORMAL;
+    assert(scenario >= NORMAL && scenario <= WRONG_SPEED_LIMIT);
+    assert(!RobStride_SetCSPJog(0,0.03f,0.5f,1.0f));
+    for(unsigned i=0;i<SIDE_COUNT;++i){
+        if (!node_ids[i]) continue;
+        assert(!RobStride_SetCSPJog(node_ids[i],0.09f,0.5f,1.0f));
+        assert(!RobStride_SetCSPJog(node_ids[i],0.03f,0.5f,10.0f));
+        assert(!RobStride_SetCSPJog(node_ids[i],0.03f,45.0f,1.0f));
+        assert(RobStride_SetCSPJog(node_ids[i],0.03f,0.5f,1.0f));
+    }
+    if (!setjmp(finished)) {
         app_run();
     }
-    if (!node_ids[SIDE_LEFT] && !node_ids[SIDE_RIGHT]) {
-        assert(tx_count == 0 && strstr(console, "QDD ID NOT SET"));
-        puts("Unassigned QDD IDs: no CAN command frames");
-    } else {
-        assert(strstr(console, "QDD_OK=1,1"));
-        for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-            assert(motors[side].configured);
-            assert(motors[side].moves > 0 && motors[side].stops > 1 && !motors[side].enabled);
-        }
-        puts("Both QDD IDs: configure, verify, jog, and stop passed");
+    if (scenario == NORMAL && node_ids[0] && node_ids[1]) {
+        assert(strstr(console, "QDD_OK=1,1") && strstr(console, "MODE_CSP=1,1"));
     }
+    for(unsigned i=0;i<SIDE_COUNT;++i) {
+        MockMotor *m=&motors[i];
+        if(!node_ids[i]) { assert(!m->moves && !m->enables); continue; }
+        assert(!m->enabled && m->configured);
+        if (scenario == NORMAL || (scenario == SWITCH_RELEASE && i==0)) {
+            assert(m->moves && m->enables==1 && m->stops>1);
+        } else {
+            assert(!m->moves);
+            if(scenario != NO_ENABLE_REPLY && scenario != POSITION_TX_ERROR) assert(!m->enables);
+            else assert(m->enables==1 && m->stops>1);
+        }
+    }
+    if(!node_ids[0] && !node_ids[1]) assert(!tx_count);
+    printf("PASS ids=%u,%u scenario=%d\n",node_ids[0],node_ids[1],scenario);
 }

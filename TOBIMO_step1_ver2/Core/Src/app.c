@@ -10,13 +10,12 @@
 /* maxon ECの静止判定時間と、脚QDDのCAN通信の監視間隔。 */
 enum {
     MAXON_REST_MS = 150,
-    QDD_POLL_MS = 50,
+    QDD_POLL_MS = 25,
     QDD_CONFIG_MAX_AGE_MS = 600,
     QDD_FRAME_MS = 10,
     QDD_FEEDBACK_MS = 40,
     QDD_STOP_MS = 200,
-    QDD_TIMEOUT_MIN = 1000,  /* 50 ms, in EL05 50-us ticks */
-    QDD_TIMEOUT_MAX = 3000,  /* 150 ms */
+    QDD_CSP_MS = 2,
 };
 
 typedef struct {
@@ -25,7 +24,13 @@ typedef struct {
     uint32_t timeout_ticks;
     uint32_t feedback_at;
     uint32_t current_limit_at;
-    bool speed_mode;
+    uint32_t speed_limit_at;
+    bool config_sent;
+    bool csp_mode;
+    bool speed_limit_ok;
+    bool position_requested;
+    bool position_received;
+    float position_rad;
     bool current_limit_ok;
     bool running;
     bool fault;
@@ -46,7 +51,50 @@ static uint32_t last_poll, last_qdd_frame, qdd_started, stop_started;
 static unsigned poll_index;
 static int driven_qdd = -1;
 static int stopping_qdd = -1;
-static bool qdd_enable_sent;
+
+typedef struct {
+    float step_rad;
+    float speed_rad_s;
+    float current_a;
+} CspJog;
+
+static CspJog jog[SIDE_COUNT];
+static bool app_started;
+static enum { WAIT_POSITION, PRELOADED, WAIT_ENABLE, SPEED_SET, TRACK } phase;
+static float target_rad;
+static const char *qdd_result = "IDLE";
+
+/* 起動時にmain.cから呼ぶ。移動方向はUARTから指定するため正の幅だけを受け付ける。 */
+bool RobStride_SetCSPJog(uint8_t motor_id, float step_rad,
+                         float speed_limit_rad_s, float current_limit_a)
+{
+    if (app_started || !motor_id ||
+        !(step_rad > 0 && step_rad <= QDD_MAX_STEP_RAD) ||
+        !(speed_limit_rad_s > 0 && speed_limit_rad_s <= QDD_MAX_SPEED_RAD_S) ||
+        !(current_limit_a > 0 && current_limit_a <= QDD_MAX_CURRENT_A)) {
+        return false;
+    }
+    for (unsigned side = 0; side < SIDE_COUNT; ++side) {
+        if (qdd_node_id[side] == motor_id) {
+            jog[side] = (CspJog){step_rad, speed_limit_rad_s, current_limit_a};
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool within_limit(float value, float expected, float tolerance)
+{
+    const float delta = value - expected;
+    return delta >= -tolerance && delta <= tolerance;
+}
+
+static float float_from_bits(uint32_t bits)
+{
+    float result;
+    memcpy(&result, &bits, sizeof result);
+    return result;
+}
 
 static void reset_maxon_speed(Side side, uint16_t counts_per_rev)
 {
@@ -70,21 +118,30 @@ static void read_qdd_replies(uint32_t now)
             }
             QddState *state = &qdd[side];
             uint32_t value;
-            if (el05_read_reply(&frame, qdd_node_id[side], EL05_MODE_REGISTER, &value)) {
-                state->speed_mode = (value & 0xffu) == EL05_SPEED_MODE;
+            if (RobStride_ReadReply(&frame, qdd_node_id[side], EL05_MODE_REGISTER, &value)) {
+                state->csp_mode = (value & 0xffu) == EL05_CSP_MODE;
                 state->mode_at = now;
-            } else if (el05_read_reply(&frame, qdd_node_id[side], EL05_TIMEOUT_REGISTER, &value)) {
+            } else if (RobStride_ReadReply(&frame, qdd_node_id[side], EL05_TIMEOUT_REGISTER, &value)) {
                 state->timeout_ticks = value;
                 state->timeout_at = now;
-            } else if (el05_read_reply(&frame, qdd_node_id[side], EL05_CURRENT_LIMIT_REGISTER, &value)) {
-                float current_limit;
-                memcpy(&current_limit, &value, sizeof current_limit);
-                state->current_limit_ok = current_limit >= QDD_TEST_CURRENT_A - 0.01f &&
-                                          current_limit <= QDD_TEST_CURRENT_A + 0.01f;
+            } else if (RobStride_ReadReply(&frame, qdd_node_id[side], EL05_CURRENT_LIMIT_REGISTER, &value)) {
+                const float current = float_from_bits(value);
+                state->current_limit_ok = current > 0 &&
+                    within_limit(current, jog[side].current_a, 0.001f);
                 state->current_limit_at = now;
+            } else if (RobStride_ReadReply(&frame, qdd_node_id[side], EL05_SPEED_LIMIT_REGISTER, &value)) {
+                const float speed = float_from_bits(value);
+                state->speed_limit_ok = speed > 0 &&
+                    within_limit(speed, jog[side].speed_rad_s, 0.001f);
+                state->speed_limit_at = now;
+            } else if (driven_qdd == (int)side && phase == WAIT_POSITION &&
+                       state->position_requested && RobStride_ReadReply(&frame, qdd_node_id[side], EL05_MECH_POS_REGISTER, &value)) {
+                state->position_rad = float_from_bits(value);
+                state->position_received = RobStride_IsFinite(state->position_rad);
             } else if ((frame.identifier >> 24) == EL05_COMM_FEEDBACK &&
                        (frame.identifier & 0xffffu) == (((unsigned)qdd_node_id[side] << 8) | EL05_HOST_ID)) {
-                state->fault = ((frame.identifier >> 16) & 0x3fu) != 0;
+                /* 異常を保持し、正常フレームで上書きしない。再確認はQCFGから行う。 */
+                state->fault |= ((frame.identifier >> 16) & 0x3fu) != 0;
                 state->running = ((frame.identifier >> 22) & 0x3u) == 2;
                 state->feedback_at = now;
             }
@@ -96,86 +153,112 @@ static void read_qdd_replies(uint32_t now)
 static bool qdd_configured(unsigned side, uint32_t now)
 {
     const QddState *state = &qdd[side];
-    return qdd_node_id[side] && state->speed_mode && state->current_limit_ok &&
+    return qdd_node_id[side] && state->config_sent && state->csp_mode &&
+           state->current_limit_ok && state->speed_limit_ok &&
+           now - state->speed_limit_at < QDD_CONFIG_MAX_AGE_MS &&
            now - state->current_limit_at < QDD_CONFIG_MAX_AGE_MS &&
            now - state->mode_at < QDD_CONFIG_MAX_AGE_MS &&
            now - state->timeout_at < QDD_CONFIG_MAX_AGE_MS &&
-           state->timeout_ticks >= QDD_TIMEOUT_MIN && state->timeout_ticks <= QDD_TIMEOUT_MAX &&
+           state->timeout_ticks == QDD_TEST_TIMEOUT_TICKS &&
            !state->fault && board_can_healthy();
 }
 
 static void poll_qdd_config(uint32_t now)
 {
-    /* Type 0x11で、速度モード・CANタイムアウト・電流制限を交互に読む。 */
+    /* Type 0x11で、CSPモード・CANタイムアウト・電流制限・速度制限を交互に読む。 */
     static const uint16_t registers[] = {
-        EL05_MODE_REGISTER, EL05_TIMEOUT_REGISTER, EL05_CURRENT_LIMIT_REGISTER,
+        EL05_MODE_REGISTER, EL05_TIMEOUT_REGISTER, EL05_CURRENT_LIMIT_REGISTER, EL05_SPEED_LIMIT_REGISTER,
     };
     const unsigned register_count = sizeof registers / sizeof registers[0];
     if (now - last_poll >= QDD_POLL_MS) {
         last_poll = now;
-        const uint8_t node = qdd_node_id[poll_index / register_count];
+        /* 左右を交互に扱う。各IDへの照会間隔は通常50 msで、100 msの監視期間内。 */
+        const uint8_t node = qdd_node_id[poll_index % SIDE_COUNT];
         if (node) {
-            const El05Frame frame = el05_read(node, registers[poll_index % register_count]);
-            (void)board_can_send(&frame);
+            (void)RobStride_ReadParam(node, registers[poll_index / SIDE_COUNT]);
         }
         poll_index = (poll_index + 1) % (register_count * SIDE_COUNT);
     }
 }
 
-/* QCFGはZIPで動作確認済みの停止・モード設定・電流設定・速度設定の手順を使う。
- * 速度ゼロで待機し、CANの通信断保護も設定する。設定の成否はSTATUSで読み戻す。 */
+/* 5 ms間隔で設定し、待ち時間ごとにFIFO0を空ける。QCFGでEnableは送らない。 */
+static bool config_step(bool queued)
+{
+    if (!queued) {
+        return false;
+    }
+    board_delay(5);
+    board_watchdog();
+    read_qdd_replies(board_now());
+    BenchInputs in = {0};
+    board_read_inputs(&in, maxon_feedback);
+    return in.interlock && board_can_healthy();
+}
+
 static bool configure_qdd(Side side)
 {
-    const uint8_t node = qdd_node_id[side];
-    if (!node || !board_can_healthy()) {
+    const uint8_t id = qdd_node_id[side];
+    if (!id || !jog[side].step_rad || !board_can_healthy()) {
         return false;
     }
     bench_stop(&bench);
     board_can_cancel_pending();
     qdd[side] = (QddState){0};
-    const El05Frame frames[] = {
-        el05_command(EL05_COMM_STOP, node),
-        el05_write_u8(node, EL05_MODE_REGISTER, EL05_SPEED_MODE),
-        el05_write_float(node, EL05_CURRENT_LIMIT_REGISTER, QDD_TEST_CURRENT_A),
-        el05_write_u32(node, EL05_TIMEOUT_REGISTER, QDD_TEST_TIMEOUT_TICKS),
-        el05_write_float(node, EL05_SPEED_REGISTER, 0.0f),
-    };
     board_delay(5);
-    for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; ++i) {
-        if (!board_can_send(&frames[i])) {
-            board_can_cancel_pending();
-            return false;
-        }
-        board_delay(5);
+    const bool sent =
+        config_step(RobStride_Stop(id)) &&
+        config_step(RobStride_WriteParamU8(id, EL05_MODE_REGISTER, EL05_CSP_MODE)) &&
+        config_step(RobStride_WriteParamFloat(id, EL05_CURRENT_LIMIT_REGISTER, jog[side].current_a)) &&
+        config_step(RobStride_WriteParamU32(id, EL05_TIMEOUT_REGISTER, QDD_TEST_TIMEOUT_TICKS)) &&
+        config_step(RobStride_WriteParamFloat(id, EL05_SPEED_LIMIT_REGISTER, jog[side].speed_rad_s));
+    qdd[side].config_sent = sent;
+    qdd_result = sent ? "CHECK_READBACK" : "CONFIG_ERROR";
+    if (!sent) {
+        board_can_cancel_pending();
     }
-    return true;
+    return sent;
 }
 
-static void update_qdd(uint32_t now, const BenchOutputs *out)
+/* 保留している位置指令を破棄し、停止フレームを一定期間再送する。 */
+static void stop_qdd(uint32_t now, const char *reason)
 {
-    /* 脚QDDは試験指令を1台ずつ処理し、停止時は保留速度指令を取り消す。 */
-    int requested = -1;
-    for (unsigned side = 0; side < SIDE_COUNT; ++side) {
-        if (out->qdd_speed_rad_s[side] != 0.0f) {
-            requested = (int)side;
+    bench_stop(&bench);
+    board_can_cancel_pending();
+    stopping_qdd = driven_qdd;
+    driven_qdd = -1;
+    stop_started = now;
+    last_qdd_frame = now - QDD_FRAME_MS;
+    qdd_result = reason;
+    if (stopping_qdd >= 0) {
+        qdd[stopping_qdd].running = false;
+        if (RobStride_Stop(qdd_node_id[stopping_qdd])) {
+            last_qdd_frame = now;
         }
     }
-    if (requested < 0 && driven_qdd >= 0) {
-        board_can_cancel_pending();
-        stopping_qdd = driven_qdd;
-        driven_qdd = -1;
-        stop_started = now;
-        last_qdd_frame = now - QDD_FRAME_MS;
-    }
+}
+
+/* 1回の相対移動。毎周期の目標加算は禁止。開始直前のmechPosに一度だけ加算する。 */
+static void update_qdd(uint32_t now, const BenchOutputs *out)
+{
     if (stopping_qdd >= 0) {
         if (now - stop_started >= QDD_STOP_MS) {
             board_can_cancel_pending();
             stopping_qdd = -1;
         } else if (now - last_qdd_frame >= QDD_FRAME_MS) {
-            const El05Frame frame = el05_command(EL05_COMM_STOP, qdd_node_id[stopping_qdd]);
-            (void)board_can_send(&frame);
+            (void)RobStride_Stop(qdd_node_id[stopping_qdd]);
             last_qdd_frame = now;
         }
+        return;
+    }
+
+    int requested = -1;
+    for (unsigned i = 0; i < SIDE_COUNT; ++i) {
+        if (out->qdd_jog_sign[i]) {
+            requested = (int)i;
+        }
+    }
+    if (driven_qdd >= 0 && driven_qdd != requested) {
+        stop_qdd(now, phase == TRACK ? "STOP_REQUESTED" : "ABORTED");
         return;
     }
     if (requested < 0) {
@@ -184,48 +267,92 @@ static void update_qdd(uint32_t now, const BenchOutputs *out)
         }
         return;
     }
-    const unsigned side = (unsigned)requested;
-    const uint8_t node = qdd_node_id[side];
+
+    const uint8_t id = qdd_node_id[requested];
+    QddState *state = &qdd[requested];
     if (driven_qdd < 0) {
-        /* 過去の速度指令が残っていても、Enableの前にゼロを送る。 */
-        const El05Frame frame = el05_write_float(node, EL05_SPEED_REGISTER, 0.0f);
-        if (board_can_send(&frame)) {
-            driven_qdd = requested;
-            qdd_enable_sent = false;
-            qdd_started = now;
-            last_qdd_frame = now;
-        } else {
-            bench_stop(&bench);
-        }
-        return;
-    }
-    if (!qdd_enable_sent) {
-        if (now - qdd_started >= QDD_FEEDBACK_MS) {
-            bench_stop(&bench);
-        } else if (now - last_qdd_frame >= QDD_FRAME_MS) {
-            const El05Frame frame = el05_command(EL05_COMM_ENABLE, node);
-            if (board_can_send(&frame)) {
-                qdd[side].running = false;
-                qdd_enable_sent = true;
-                qdd_started = now;
-            }
-            last_qdd_frame = now;
-        }
+        driven_qdd = requested;
+        phase = WAIT_POSITION;
+        state->position_requested = false;
+        state->position_received = false;
+        qdd_started = now;
+        qdd_result = "READ_POSITION";
+        /* 待機時のパラメータ読出しが保留中なら取り消し、次の周期で読出す。 */
+        board_can_cancel_pending();
+        last_qdd_frame = now;
         return;
     }
 
-    /* Enable応答と連続受信を確認してから、検証済みのType 0x12で速度を送る。 */
-    if ((now - qdd_started >= QDD_FEEDBACK_MS && !qdd[side].running) ||
-        (qdd[side].running && now - qdd[side].feedback_at >= QDD_FEEDBACK_MS)) {
-        bench_stop(&bench);
+    bool sent;
+    switch (phase) {
+    case WAIT_POSITION:
+        if (now - qdd_started >= QDD_FEEDBACK_MS) {
+            stop_qdd(now, "NO_MECH_POS");
+            return;
+        }
+        if (now - last_qdd_frame < QDD_CSP_MS) {
+            return;
+        }
+        if (!state->position_received) {
+            if (state->position_requested) {
+                return;  /* 同じ読出しを重ねず、応答またはタイムアウトまで待つ。 */
+            }
+            sent = RobStride_ReadParam(id, EL05_MECH_POS_REGISTER);
+            state->position_requested = sent;
+        } else {
+            const float start = state->position_rad;
+            target_rad = start + out->qdd_jog_sign[requested] * jog[requested].step_rad;
+            if (!RobStride_IsFinite(target_rad) ||
+                !within_limit(target_rad, start, QDD_MAX_STEP_RAD + 0.00001f)) {
+                stop_qdd(now, "INVALID_TARGET");
+                return;
+            }
+            /* Enable前に旧目標を実測した現在位置で置き換える。 */
+            sent = RobStride_SetPositionCSP(id, start);
+            phase = PRELOADED;
+        }
+        break;
+    case PRELOADED:
+        if (now - last_qdd_frame < 5u) {
+            return;
+        }
+        state->running = false;
+        sent = RobStride_Enable(id);
+        qdd_started = now;
+        phase = WAIT_ENABLE;
+        break;
+    case WAIT_ENABLE:
+        if (now - qdd_started >= QDD_FEEDBACK_MS) {
+            stop_qdd(now, "NO_ENABLE_REPLY");
+            return;
+        }
+        if (!state->running || now - last_qdd_frame < QDD_CSP_MS) {
+            return;
+        }
+        /* EL05のCSP手順に従いEnable後も速度上限を明示してから位置を送る。 */
+        sent = RobStride_WriteParamFloat(id, EL05_SPEED_LIMIT_REGISTER, jog[requested].speed_rad_s);
+        phase = SPEED_SET;
+        break;
+    case SPEED_SET:
+    case TRACK:
+        if (!state->running || now - state->feedback_at >= QDD_FEEDBACK_MS) {
+            stop_qdd(now, "LOST_FEEDBACK");
+            return;
+        }
+        if (now - last_qdd_frame < QDD_CSP_MS) {
+            return;
+        }
+        sent = RobStride_SetPositionCSP(id, target_rad);
+        phase = TRACK;
+        qdd_result = "CSP_SENT";
+        break;
+    default:
+        stop_qdd(now, "STATE_ERROR");
         return;
     }
-    if (qdd[side].running && now - last_qdd_frame >= QDD_FRAME_MS) {
-        const El05Frame frame = el05_write_float(node, EL05_SPEED_REGISTER, out->qdd_speed_rad_s[side]);
-        if (!board_can_send(&frame)) {
-            bench_stop(&bench);
-        }
-        last_qdd_frame = now;
+    last_qdd_frame = now;
+    if (!sent) {
+        stop_qdd(now, "TX_FAILED");
     }
 }
 
@@ -271,10 +398,14 @@ static void print_status(const BenchInputs *inputs)
              (unsigned)inputs->interlock, maxon_feedback[0].count, maxon_feedback[1].count, (unsigned)inputs->qdd_verified[0],
              (unsigned)inputs->qdd_verified[1], qdd[0].timeout_ticks, qdd[1].timeout_ticks);
     board_print(line);
-    snprintf(line, sizeof line, "QDD_ID=0x%02X,0x%02X MODE_SPEED=%u,%u CURRENT_OK=%u,%u\r\n",
+    snprintf(line, sizeof line, "QDD_ID=0x%02X,0x%02X MODE_CSP=%u,%u CURRENT_OK=%u,%u\r\n",
              (unsigned)qdd_node_id[0], (unsigned)qdd_node_id[1],
-             (unsigned)qdd[0].speed_mode, (unsigned)qdd[1].speed_mode,
+             (unsigned)qdd[0].csp_mode, (unsigned)qdd[1].csp_mode,
              (unsigned)qdd[0].current_limit_ok, (unsigned)qdd[1].current_limit_ok);
+    board_print(line);
+    snprintf(line, sizeof line, "SPEED_LIMIT_OK=%u,%u FAULT=%u,%u CAN_OK=%u QDD_LAST=%s\r\n",
+             (unsigned)qdd[0].speed_limit_ok, (unsigned)qdd[1].speed_limit_ok,
+             (unsigned)qdd[0].fault, (unsigned)qdd[1].fault, (unsigned)board_can_healthy(), qdd_result);
     board_print(line);
     char rpm[SIDE_COUNT][16], peak[SIDE_COUNT][16];
     for (unsigned side = 0; side < SIDE_COUNT; ++side) {
@@ -354,7 +485,7 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
             return;
         }
         if (action == ACTION_QDD && !inputs->qdd_verified[side]) {
-            board_print("REJECTED: QDD ID/mode/current/CAN timeout - check STATUS\r\n");
+            board_print("REJECTED: QDD ID/CSP/limits/CAN timeout - check STATUS\r\n");
         } else if (action == ACTION_MAXON_EC && !inputs->maxon_stationary[side]) {
             board_print("REJECTED: maxon EC encoder not stationary\r\n");
         } else {
@@ -397,8 +528,9 @@ static void read_console(uint32_t now, const BenchInputs *inputs)
 
 void app_run(void)
 {
+    app_started = true;
     board_init();
-    board_print("TOBIMO ver2 / LPUART1 / STATUS for inputs\r\n");
+    board_print("TOBIMO ver2 / CSP5 / LPUART1 / STATUS for inputs\r\n");
     board_print_as5601_status();
     for (;;) {
         BenchInputs inputs = {0};

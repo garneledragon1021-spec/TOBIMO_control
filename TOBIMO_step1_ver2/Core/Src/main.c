@@ -29,6 +29,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app.h"
+#include "robot_config.h"
 #include "board.h"
 #include "stdio.h"
 #include <string.h>
@@ -108,7 +109,19 @@ int main(void)
   MX_IWDG_Init();
   MX_LPUART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* 低レイヤの初期化後、左右のセンサとアクチュエーターの統合制御を開始する。 */
+  /* ID、1回の移動幅 [rad]、速度上限 [rad/s]、電流上限 [A] の順。
+   * 登録だけでは動作しない。QCFG → STATUS → ARM → QL+ 等で1回だけ試験する。 */
+#if QDD_LEFT_CAN_ID != 0
+  if (!RobStride_SetCSPJog(QDD_LEFT_CAN_ID, 0.03f, 0.50f, 1.00f)) {
+    Error_Handler();
+  }
+#endif
+#if QDD_RIGHT_CAN_ID != 0
+  if (!RobStride_SetCSPJog(QDD_RIGHT_CAN_ID, 0.03f, 0.50f, 1.00f)) {
+    Error_Handler();
+  }
+#endif
+  /* board_init内でFDCANを一度だけ開始する。RX FIFO0はポーリング専用。 */
   app_run();
   /* USER CODE END 2 */
 

@@ -1,11 +1,11 @@
 #ifndef TOBIMO_ROBOT_CONFIG_H
 #define TOBIMO_ROBOT_CONFIG_H
 
-/* 実機のCAN IDが決まったら左右をそれぞれ記入する。0は未設定で送信対象外。
+/* 単体試験用にID 6を左に仮割当て。左右は実機に合わせる。0は未設定で送信対象外。
  * ZIPで単体試験に使ったIDは0x06。ホストIDは検証済みの0xFD。 */
 #define QDD_HOST_CAN_ID        0xFDu
 #ifndef QDD_LEFT_CAN_ID
-#define QDD_LEFT_CAN_ID        0x00u
+#define QDD_LEFT_CAN_ID        0x06u
 #endif
 #ifndef QDD_RIGHT_CAN_ID
 #define QDD_RIGHT_CAN_ID       0x00u
@@ -20,10 +20,11 @@
 _Static_assert(SERVO_JOG_OFFSET_US >= 0 && SERVO_JOG_OFFSET_US <= 1000,
                "FT5325M PWM range: 500-2500 us");
 
-/* EL05速度モードの短時間試験値。単位はrad/s、A、50 µs。 */
-#define QDD_TEST_SPEED_RAD_S    1.0f
-#define QDD_TEST_CURRENT_A      1.0f
-#define QDD_TEST_TIMEOUT_TICKS  2000u
+/* CSP単体試験の上限。実際の試験値はmain.cから左右別に指定する。 */
+#define QDD_MAX_STEP_RAD       0.05f
+#define QDD_MAX_SPEED_RAD_S    1.0f
+#define QDD_MAX_CURRENT_A      1.0f
+#define QDD_TEST_TIMEOUT_TICKS 2000u  /* 50 µs × 2000 = 100 ms */
 
 /* IDの重複やホスト宛てへのモーター指令をビルド時に防ぐ。 */
 _Static_assert(QDD_LEFT_CAN_ID <= 0xFEu && QDD_RIGHT_CAN_ID <= 0xFEu, "CAN ID range");
