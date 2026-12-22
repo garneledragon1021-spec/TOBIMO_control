@@ -9,6 +9,7 @@
 #include "usart.h"
 
 #include <string.h>
+#include <stdio.h>
 
 typedef struct {
     GPIO_TypeDef *port;
@@ -221,6 +222,22 @@ void board_print_as5601_status(void)
 {
     board_print(as5601_write_ok ? "AS5601 SHARED WRITE_ACK ABN=0x08\r\n"
                                : "AS5601 SHARED WRITE_ERR\r\n");
+}
+
+void board_print_as5601_magnetic(void)
+{
+    As5601MagneticSample sample;
+    if (!as5601_read_single(&hi2c1, &sample)) {
+        board_print("AS5601 MAG READ_ERR\r\n");
+        return;
+    }
+    char line[128];
+    snprintf(line, sizeof line,
+             "AS5601 SINGLE RAW_ANGLE=%u AGC=%u MAGNITUDE=%u MD=%u ML=%u MH=%u\r\n",
+             (unsigned)sample.raw_angle, (unsigned)sample.agc, (unsigned)sample.magnitude,
+             (unsigned)((sample.status >> 5) & 1u), (unsigned)((sample.status >> 4) & 1u),
+             (unsigned)((sample.status >> 3) & 1u));
+    board_print(line);
 }
 
 static bool imu_vector(uint8_t reg, int16_t values[3])

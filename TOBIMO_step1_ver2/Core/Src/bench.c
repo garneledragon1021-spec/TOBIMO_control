@@ -35,13 +35,13 @@ bool bench_start(Bench *bench, Action action, Side side, int sign, uint32_t now,
 {
     if (!bench->armed || !inputs->interlock || bench->action != ACTION_NONE ||
         now - bench->armed_at >= ARM_MS || (unsigned)side >= SIDE_COUNT ||
-        (sign != -1 && sign != 1) || action <= ACTION_NONE || action > ACTION_QDD) {
+        (sign != -1 && sign != 1) || action <= ACTION_NONE || action > ACTION_QDD_CYCLE) {
         return false;
     }
     if (action == ACTION_MAXON_EC && !inputs->maxon_stationary[side]) {
         return false;
     }
-    if (action == ACTION_QDD && !inputs->qdd_verified[side]) {
+    if ((action == ACTION_QDD || action == ACTION_QDD_CYCLE) && !inputs->qdd_verified[side]) {
         return false;
     }
     bench->armed = false;
@@ -92,8 +92,10 @@ BenchOutputs bench_update(Bench *bench, uint32_t now, const BenchInputs *inputs)
         }
         break;
     case ACTION_QDD:
-        /* EL05のCAN状態を確認できる間だけ、脚の速度指令を出す。 */
-        if (elapsed < QDD_PULSE_MS && inputs->qdd_verified[side]) {
+    case ACTION_QDD_CYCLE:
+        /* 通常のQL/QRは120 ms。往復試験だけPC0保持と設定確認を条件に継続する。 */
+        if ((bench->action == ACTION_QDD_CYCLE || elapsed < QDD_PULSE_MS) &&
+            inputs->qdd_verified[side]) {
             output.qdd_jog_sign[side] = (int8_t)bench->sign;
             return output;
         }

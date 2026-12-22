@@ -28,6 +28,7 @@ void board_apply(const BenchOutputs *outputs);
 int board_read_byte(void);
 void board_print(const char *text);
 void board_print_as5601_status(void);
+void board_print_as5601_magnetic(void);
 bool board_read_imu(ImuRaw *imu);
 /* FDCAN1の全QDD送信をこの関数に集約する。 */
 bool RobStride_SendFrame(uint8_t motor_id, uint8_t comm_type, const uint8_t data[8]);

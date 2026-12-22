@@ -109,15 +109,23 @@ int main(void)
   MX_IWDG_Init();
   MX_LPUART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* ID、1回の移動幅 [rad]、速度上限 [rad/s]、電流上限 [A] の順。
+  /* QTEST L/R：開始位置からの角度 [度] と次の指令までの間隔 [ms]。
+   * PC0を押すたびに基準位置を読み直す。起動時は通常モード。 */
+#if QDD_LEFT_CAN_ID != 0 || QDD_RIGHT_CAN_ID != 0
+  const QddAngleDelay outward = { .degrees = 2.0f, .delay_ms = 1000u };
+  const QddAngleDelay back    = { .degrees = 0.0f, .delay_ms = 1000u };
+#endif
+  /* ID、単発の移動幅 [rad]、共通の速度上限 [rad/s]、電流上限 [A] の順。
    * 登録だけでは動作しない。QCFG → STATUS → ARM → QL+ 等で1回だけ試験する。 */
 #if QDD_LEFT_CAN_ID != 0
-  if (!RobStride_SetCSPJog(QDD_LEFT_CAN_ID, 0.03f, 0.50f, 1.00f)) {
+  if (!RobStride_SetCSPJog(QDD_LEFT_CAN_ID, 0.03f, 0.50f, 1.00f) ||
+      !RobStride_SetCSPCycle(QDD_LEFT_CAN_ID, outward, back)) {
     Error_Handler();
   }
 #endif
 #if QDD_RIGHT_CAN_ID != 0
-  if (!RobStride_SetCSPJog(QDD_RIGHT_CAN_ID, 0.03f, 0.50f, 1.00f)) {
+  if (!RobStride_SetCSPJog(QDD_RIGHT_CAN_ID, 0.03f, 0.50f, 1.00f) ||
+      !RobStride_SetCSPCycle(QDD_RIGHT_CAN_ID, outward, back)) {
     Error_Handler();
   }
 #endif

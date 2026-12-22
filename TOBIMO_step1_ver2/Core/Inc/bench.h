@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 typedef enum { SIDE_LEFT, SIDE_RIGHT, SIDE_COUNT } Side;
-typedef enum { ACTION_NONE, ACTION_MAXON_EC, ACTION_SERVO, ACTION_QDD } Action;
+typedef enum { ACTION_NONE, ACTION_MAXON_EC, ACTION_SERVO, ACTION_QDD, ACTION_QDD_CYCLE } Action;
 
 /* 股関節サーボの90°指令。実際の関節角はサーボホーンの取り付け位置で決まる。 */
 enum { SERVO_NEUTRAL_US = 1500 };
@@ -22,7 +22,7 @@ typedef struct {
     bool maxon_direction[SIDE_COUNT];
     bool maxon_direction_valid[SIDE_COUNT];
     uint16_t maxon_dac[SIDE_COUNT];
-    /* 股関節サーボのパルス幅 [µs] と、脚QDDのCSP試験方向（-1/0/+1） [rad/s]。 */
+    /* 股関節サーボのパルス幅 [µs] と、脚QDDのCSP試験方向（-1/0/+1）。 */
     uint16_t servo_pwm_us[SIDE_COUNT];
     int8_t qdd_jog_sign[SIDE_COUNT];
 } BenchOutputs;

@@ -1,6 +1,7 @@
 #include "app.h"
 #include "board.h"
 #include "robot_config.h"
+#include "imu_attitude.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -16,6 +17,9 @@ enum {
     QDD_FEEDBACK_MS = 40,
     QDD_STOP_MS = 200,
     QDD_CSP_MS = 2,
+    SWITCH_STABLE_MS = 30,
+    CONFIG_GAP_MS = 5,
+    CONFIG_STEP_COUNT = 5,
 };
 
 typedef struct {
@@ -81,6 +85,62 @@ bool RobStride_SetCSPJog(uint8_t motor_id, float step_rad,
         }
     }
     return false;
+}
+
+/* QTESTは通常のARMとは排他。起動時・STOP後は必ず通常モード。 */
+typedef struct {
+    float offset[2];
+    uint32_t delay[2];
+} CspCycle;
+static CspCycle cycles[SIDE_COUNT];
+static struct {
+    enum { NORMAL_MODE, NEED_RELEASE, RELEASED, PRESSING, SETTING, VERIFYING, CYCLING } mode;
+    Side side;
+    unsigned config_index;
+    unsigned point;
+    uint32_t since;
+    uint32_t point_at;
+} test;
+
+bool RobStride_SetCSPCycle(uint8_t motor_id, QddAngleDelay first, QddAngleDelay second)
+{
+    const float scale = 3.14159265f / 180.0f;
+    const float a = first.degrees * scale, b = second.degrees * scale;
+    if (app_started || !motor_id || !first.delay_ms || !second.delay_ms ||
+        !(a >= -QDD_MAX_STEP_RAD && a <= QDD_MAX_STEP_RAD) ||
+        !(b >= -QDD_MAX_STEP_RAD && b <= QDD_MAX_STEP_RAD) ||
+        !(a - b >= -QDD_MAX_STEP_RAD && a - b <= QDD_MAX_STEP_RAD)) {
+        return false;
+    }
+    for (unsigned i = 0; i < SIDE_COUNT; ++i) {
+        if (qdd_node_id[i] == motor_id) {
+            cycles[i] = (CspCycle){{a, b}, {first.delay_ms, second.delay_ms}};
+            return true;
+        }
+    }
+    return false;
+}
+
+/* UART表示は停止指令の後に回し、出力停止を待たせない。 */
+static bool report_exit;
+
+static void leave_test(void)
+{
+    if (test.mode != NORMAL_MODE) {
+        report_exit = true;
+        if (test.mode == SETTING || test.mode == VERIFYING) {
+            board_can_cancel_pending();
+            qdd[test.side].config_sent = false;
+        }
+    }
+    bench_stop(&bench);
+    test.mode = NORMAL_MODE;
+}
+
+static void require_release(uint32_t now)
+{
+    test.mode = NEED_RELEASE;
+    test.since = now;
 }
 
 static bool within_limit(float value, float expected, float tolerance)
@@ -163,60 +223,148 @@ static bool qdd_configured(unsigned side, uint32_t now)
            !state->fault && board_can_healthy();
 }
 
+static const uint16_t config_regs[] = {
+    EL05_MODE_REGISTER, EL05_TIMEOUT_REGISTER, EL05_CURRENT_LIMIT_REGISTER, EL05_SPEED_LIMIT_REGISTER,
+};
+enum { CONFIG_REG_COUNT = sizeof config_regs / sizeof config_regs[0] };
+
 static void poll_qdd_config(uint32_t now)
 {
-    /* Type 0x11で、CSPモード・CANタイムアウト・電流制限・速度制限を交互に読む。 */
-    static const uint16_t registers[] = {
-        EL05_MODE_REGISTER, EL05_TIMEOUT_REGISTER, EL05_CURRENT_LIMIT_REGISTER, EL05_SPEED_LIMIT_REGISTER,
-    };
-    const unsigned register_count = sizeof registers / sizeof registers[0];
+    if (test.mode == SETTING) {
+        return;  /* 設定書込みと照会を同じ送信枠で競合させない。 */
+    }
     if (now - last_poll >= QDD_POLL_MS) {
         last_poll = now;
         /* 左右を交互に扱う。各IDへの照会間隔は通常50 msで、100 msの監視期間内。 */
         const uint8_t node = qdd_node_id[poll_index % SIDE_COUNT];
         if (node) {
-            (void)RobStride_ReadParam(node, registers[poll_index / SIDE_COUNT]);
+            (void)RobStride_ReadParam(node, config_regs[poll_index / SIDE_COUNT]);
         }
-        poll_index = (poll_index + 1) % (register_count * SIDE_COUNT);
+        poll_index = (poll_index + 1) % (CONFIG_REG_COUNT * SIDE_COUNT);
     }
 }
 
-/* 5 ms間隔で設定し、待ち時間ごとにFIFO0を空ける。QCFGでEnableは送らない。 */
-static bool config_step(bool queued)
+/* 手動のQCFGとPC0試験で書き込む内容を共通化。ここではEnableしない。 */
+static bool write_config_step(Side side, unsigned index)
 {
-    if (!queued) {
-        return false;
+    const uint8_t id = qdd_node_id[side];
+    switch (index) {
+    case 0: return RobStride_Stop(id);
+    case 1: return RobStride_WriteParamU8(id, EL05_MODE_REGISTER, EL05_CSP_MODE);
+    case 2: return RobStride_WriteParamFloat(id, EL05_CURRENT_LIMIT_REGISTER, jog[side].current_a);
+    case 3: return RobStride_WriteParamU32(id, EL05_TIMEOUT_REGISTER, QDD_TEST_TIMEOUT_TICKS);
+    case 4: return RobStride_WriteParamFloat(id, EL05_SPEED_LIMIT_REGISTER, jog[side].speed_rad_s);
+    default: return false;
     }
-    board_delay(5);
-    board_watchdog();
-    read_qdd_replies(board_now());
-    BenchInputs in = {0};
-    board_read_inputs(&in, maxon_feedback);
-    return in.interlock && board_can_healthy();
+}
+
+static bool prepare_config(Side side)
+{
+    bench_stop(&bench);
+    board_can_cancel_pending();
+    qdd[side] = (QddState){0};
+    return qdd_node_id[side] && jog[side].step_rad > 0 && board_can_healthy();
 }
 
 static bool configure_qdd(Side side)
 {
-    const uint8_t id = qdd_node_id[side];
-    if (!id || !jog[side].step_rad || !board_can_healthy()) {
+    if (!prepare_config(side)) {
         return false;
     }
-    bench_stop(&bench);
-    board_can_cancel_pending();
-    qdd[side] = (QddState){0};
-    board_delay(5);
-    const bool sent =
-        config_step(RobStride_Stop(id)) &&
-        config_step(RobStride_WriteParamU8(id, EL05_MODE_REGISTER, EL05_CSP_MODE)) &&
-        config_step(RobStride_WriteParamFloat(id, EL05_CURRENT_LIMIT_REGISTER, jog[side].current_a)) &&
-        config_step(RobStride_WriteParamU32(id, EL05_TIMEOUT_REGISTER, QDD_TEST_TIMEOUT_TICKS)) &&
-        config_step(RobStride_WriteParamFloat(id, EL05_SPEED_LIMIT_REGISTER, jog[side].speed_rad_s));
-    qdd[side].config_sent = sent;
-    qdd_result = sent ? "CHECK_READBACK" : "CONFIG_ERROR";
-    if (!sent) {
-        board_can_cancel_pending();
+    for (unsigned i = 0; i < CONFIG_STEP_COUNT; ++i) {
+        board_delay(CONFIG_GAP_MS);
+        board_watchdog();
+        read_qdd_replies(board_now());
+        BenchInputs in = {0};
+        board_read_inputs(&in, maxon_feedback);
+        if (!in.interlock || !board_can_healthy() || !write_config_step(side, i)) {
+            board_can_cancel_pending();
+            qdd_result = "CONFIG_ERROR";
+            return false;
+        }
     }
-    return sent;
+    qdd[side].config_sent = true;
+    last_poll = board_now();
+    qdd_result = "CHECK_READBACK";
+    return true;
+}
+
+/* UARTで選択した側だけをPC0で動かす。待機中も受信、停止判定、IWDGを継続。 */
+static void update_test(uint32_t now, const BenchInputs *in)
+{
+    if (test.mode == NORMAL_MODE || stopping_qdd >= 0) return;
+    const Side side = test.side;
+    if (!in->interlock) {
+        if (test.mode == NEED_RELEASE) {
+            if (now - test.since >= SWITCH_STABLE_MS) {
+                test.mode = RELEASED;
+                board_print("QTEST READY / HOLD PC0\r\n");
+            }
+        } else if (test.mode != RELEASED) {
+            if (test.mode == SETTING || test.mode == VERIFYING) {
+                board_can_cancel_pending();
+                qdd[side].config_sent = false;
+            }
+            require_release(now);
+        }
+        return;  /* bench_updateも同じ周回でPC0解放を検出する。 */
+    }
+
+    switch (test.mode) {
+    case NEED_RELEASE:
+        test.since = now;
+        break;
+    case RELEASED:
+        test.mode = PRESSING;
+        test.since = now;
+        break;
+    case PRESSING:
+        if (now - test.since < SWITCH_STABLE_MS) break;
+        if (!prepare_config(side)) {
+            qdd_result = "CAN_ERROR";
+            require_release(now);
+            break;
+        }
+        test.config_index = 0;
+        test.mode = SETTING;
+        test.since = now;
+        break;
+    case SETTING:
+        if (now - test.since < CONFIG_GAP_MS) break;
+        if (!board_can_healthy() || !write_config_step(side, test.config_index)) {
+            board_can_cancel_pending();
+            qdd_result = "CONFIG_ERROR";
+            require_release(now);
+            break;
+        }
+        test.since = now;
+        if (++test.config_index == CONFIG_STEP_COUNT) {
+            qdd[side].config_sent = true;
+            test.mode = VERIFYING;
+            qdd_result = "CHECK_READBACK";
+            last_poll = now;
+        }
+        break;
+    case VERIFYING:
+        if (now - test.since >= QDD_CONFIG_MAX_AGE_MS || qdd[side].fault || !board_can_healthy()) {
+            qdd_result = "VERIFY_FAILED";
+            qdd[side].config_sent = false;
+            require_release(now);
+        } else if (in->qdd_verified[side]) {
+            /* 新たな押下を1回限りの開始許可に変換し、この場で消費する。 */
+            if (bench_arm(&bench, now, in->interlock) &&
+                bench_start(&bench, ACTION_QDD_CYCLE, side, 1, now, in)) {
+                test.mode = CYCLING;
+            } else {
+                bench_stop(&bench);
+                require_release(now);
+            }
+        }
+        break;
+    case CYCLING:
+    case NORMAL_MODE:
+        break;
+    }
 }
 
 /* 保留している位置指令を破棄し、停止フレームを一定期間再送する。 */
@@ -224,6 +372,7 @@ static void stop_qdd(uint32_t now, const char *reason)
 {
     bench_stop(&bench);
     board_can_cancel_pending();
+    if (test.mode != NORMAL_MODE) require_release(now);
     stopping_qdd = driven_qdd;
     driven_qdd = -1;
     stop_started = now;
@@ -237,7 +386,7 @@ static void stop_qdd(uint32_t now, const char *reason)
     }
 }
 
-/* 1回の相対移動。毎周期の目標加算は禁止。開始直前のmechPosに一度だけ加算する。 */
+/* 単発・往復とも開始時のmechPosを基準にする。角度を累積しない。 */
 static void update_qdd(uint32_t now, const BenchOutputs *out)
 {
     if (stopping_qdd >= 0) {
@@ -301,7 +450,9 @@ static void update_qdd(uint32_t now, const BenchOutputs *out)
             state->position_requested = sent;
         } else {
             const float start = state->position_rad;
-            target_rad = start + out->qdd_jog_sign[requested] * jog[requested].step_rad;
+            test.point = 0;
+            target_rad = start + (test.mode == CYCLING ? cycles[requested].offset[0] :
+                                  out->qdd_jog_sign[requested] * jog[requested].step_rad);
             if (!RobStride_IsFinite(target_rad) ||
                 !within_limit(target_rad, start, QDD_MAX_STEP_RAD + 0.00001f)) {
                 stop_qdd(now, "INVALID_TARGET");
@@ -341,6 +492,29 @@ static void update_qdd(uint32_t now, const BenchOutputs *out)
         }
         if (now - last_qdd_frame < QDD_CSP_MS) {
             return;
+        }
+        if (test.mode == CYCLING) {
+            const CspCycle *cycle = &cycles[requested];
+            if (phase == SPEED_SET) {
+                test.point_at = now;
+                last_poll = now;
+                poll_index = 0;
+            } else if (now - last_poll >= QDD_POLL_MS) {
+                /* 長時間保持中も4項目の読戻しを継続。位置送信と同じ枠を使い分ける。 */
+                sent = RobStride_ReadParam(id, config_regs[poll_index]);
+                poll_index = (poll_index + 1u) % CONFIG_REG_COUNT;
+                last_poll = now;
+                break;
+            } else if (now - test.point_at >= cycle->delay[test.point]) {
+                test.point ^= 1u;
+                test.point_at = now;
+                target_rad = state->position_rad + cycle->offset[test.point];
+                if (!RobStride_IsFinite(target_rad) ||
+                    !within_limit(target_rad, state->position_rad, QDD_MAX_STEP_RAD + 0.00001f)) {
+                    stop_qdd(now, "INVALID_TARGET");
+                    return;
+                }
+            }
         }
         sent = RobStride_SetPositionCSP(id, target_rad);
         phase = TRACK;
@@ -388,10 +562,54 @@ static void format_rpm(char out[16], bool valid, int32_t rpm_x10)
              magnitude / 10, magnitude % 10);
 }
 
+static ImuAttitude attitude;
+static uint32_t imu_poll_at, imu_stream_at;
+static bool imu_stream;
+
+static void print_attitude(uint32_t now)
+{
+    char line[128];
+    if (!attitude.calibrated || !attitude.valid || now - attitude.last_ms > 50u) {
+        snprintf(line, sizeof line, "IMU ATTITUDE INVALID CAL=%u/100\r\n", attitude.calibration_count);
+    } else {
+        snprintf(line, sizeof line,
+                 "IMU ROLL_CDEG=%ld PITCH_CDEG=%ld GYRO_CDPS=%ld,%ld,%ld ACC_USED=%u\r\n",
+                 (long)(attitude.roll_deg * 100.0f), (long)(attitude.pitch_deg * 100.0f),
+                 (long)(attitude.gyro_dps[0] * 100.0f), (long)(attitude.gyro_dps[1] * 100.0f),
+                 (long)(attitude.gyro_dps[2] * 100.0f), (unsigned)attitude.accel_used);
+    }
+    board_print(line);
+}
+
+static void update_attitude(uint32_t now, const BenchInputs *inputs)
+{
+    /* 既存のCAN駆動・停止試験中はブロッキングI2C/UARTを追加しない。 */
+    if (inputs->interlock || test.mode != NORMAL_MODE || bench.action != ACTION_NONE ||
+        driven_qdd >= 0 || stopping_qdd >= 0) {
+        attitude.valid = false;
+        return;
+    }
+    if (now - imu_poll_at < 10u) return;
+    imu_poll_at = now;
+    ImuRaw raw;
+    if (board_read_imu(&raw)) {
+        imu_attitude_update(&attitude, raw.accel, raw.gyro, board_now());
+    } else {
+        attitude.valid = false;
+        if (!attitude.calibrated) imu_attitude_reset(&attitude);
+    }
+    if (imu_stream && now - imu_stream_at >= 100u) {
+        imu_stream_at = now;
+        print_attitude(board_now());
+    }
+}
+
 static void print_status(const BenchInputs *inputs)
 {
     char line[128];
     ImuRaw imu;
+    board_print(test.mode == NORMAL_MODE ? "MODE=NORMAL\r\n" :
+                test.side == SIDE_LEFT ? "MODE=QTEST L\r\n" : "MODE=QTEST R\r\n");
     /* ENCとMOTOR_RPMはmaxon EC車輪、QDD_OKとCAN_TIMEOUTは脚EL05。 */
     snprintf(line, sizeof line, "ARM_SW=%u ENC=%" PRIu32 ",%" PRIu32
              " QDD_OK=%u,%u CAN_TIMEOUT=%" PRIu32 ",%" PRIu32 "\r\n",
@@ -417,6 +635,7 @@ static void print_status(const BenchInputs *inputs)
              (unsigned)maxon_feedback[1].speed.counts_per_rev, peak[0], peak[1]);
     board_print(line);
     board_print_as5601_status();
+    print_attitude(board_now());
     if (!board_read_imu(&imu)) {
         board_print("IMU unavailable\r\n");
         return;
@@ -430,7 +649,7 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
 {
     /* STOPは試験中にも受け付け、他のコマンドは待機に戻ってから受け付ける。 */
     if (strcmp(line, "STOP") == 0) {
-        bench_stop(&bench);
+        leave_test();
         return;
     }
     if (bench.action != ACTION_NONE || stopping_qdd >= 0 || driven_qdd >= 0) {
@@ -438,6 +657,51 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
     }
     if (strcmp(line, "STATUS") == 0) {
         print_status(inputs);
+        return;
+    }
+    if (strcmp(line, "IMU OFF") == 0) {
+        imu_stream = false;
+        board_print("IMU STREAM OFF\r\n");
+        return;
+    }
+    if (strcmp(line, "IMU ON") == 0 || strcmp(line, "IMU CAL") == 0) {
+        if (inputs->interlock || test.mode != NORMAL_MODE) {
+            board_print("STOP AND RELEASE PC0 FOR IMU TEST\r\n");
+            return;
+        }
+        if (strcmp(line, "IMU CAL") == 0) {
+            imu_attitude_reset(&attitude);
+            board_print("IMU CAL: KEEP STILL\r\n");
+        } else {
+            imu_stream = true;
+            board_print("IMU STREAM ON\r\n");
+        }
+        return;
+    }
+    if (strcmp(line, "STATUS MAG") == 0) {
+        if (test.mode != NORMAL_MODE || inputs->interlock) {
+            board_print("STOP AND RELEASE PC0 FOR MAG TEST\r\n");
+            return;
+        }
+        print_status(inputs);
+        board_print_as5601_magnetic();
+        return;
+    }
+    if (test.mode != NORMAL_MODE) {
+        board_print("QTEST SELECTED / STOP TO EXIT\r\n");
+        return;
+    }
+    if (strcmp(line, "QTEST L") == 0 || strcmp(line, "QTEST R") == 0) {
+        const Side side = line[6] == 'L' ? SIDE_LEFT : SIDE_RIGHT;
+        bench_stop(&bench);
+        if (!qdd_node_id[side] || !cycles[side].delay[0] || !jog[side].step_rad) {
+            board_print("QTEST ID OR PARAMS NOT SET\r\n");
+            return;
+        }
+        test.side = side;
+        require_release(now);
+        board_print(side == SIDE_LEFT ? "QTEST L" : "QTEST R");
+        board_print(" / RELEASE THEN HOLD PC0 / STOP TO EXIT\r\n");
         return;
     }
     if (strcmp(line, "ARM") == 0) {
@@ -493,7 +757,7 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
         }
         return;
     }
-    board_print("STATUS QCFG CPR ARM STOP WL+ WR+ SL+ SR+ QL+ QR+; use + or -\r\n");
+    board_print("STATUS / STATUS MAG (ONE AS5601) / QTEST L/R QCFG CPR ARM STOP WL+ WR+ SL+ SR+ QL+ QR+; use + or -\r\n");
 }
 
 static void read_console(uint32_t now, const BenchInputs *inputs)
@@ -507,7 +771,7 @@ static void read_console(uint32_t now, const BenchInputs *inputs)
         return;
     }
     if (byte == -2 || byte == 0x1b) {
-        bench_stop(&bench);
+        leave_test();
         length = 0;
         discard = byte == -2;
         return;
@@ -530,7 +794,7 @@ void app_run(void)
 {
     app_started = true;
     board_init();
-    board_print("TOBIMO ver2 / CSP5 / LPUART1 / STATUS for inputs\r\n");
+    board_print("TOBIMO ver2 / CSP5 / LPUART1 / STATUS / QTEST L or R\r\n");
     board_print_as5601_status();
     for (;;) {
         BenchInputs inputs = {0};
@@ -541,9 +805,15 @@ void app_run(void)
         /* UART応答送信後の時刻と入力で、出力の期限とPC0を再確認する。 */
         now = board_now();
         read_inputs(&inputs);
+        update_test(now, &inputs);
         const BenchOutputs outputs = bench_update(&bench, now, &inputs);
         board_apply(&outputs);
         update_qdd(now, &outputs);
+        update_attitude(now, &inputs);
+        if (report_exit && stopping_qdd < 0) {
+            report_exit = false;
+            board_print("QTEST EXIT / MODE=NORMAL\r\n");
+        }
         board_watchdog();
     }
 }
