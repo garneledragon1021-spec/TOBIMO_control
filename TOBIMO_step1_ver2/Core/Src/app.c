@@ -1,7 +1,6 @@
 #include "app.h"
 #include "board.h"
 #include "robot_config.h"
-#include "imu_attitude.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -562,48 +561,6 @@ static void format_rpm(char out[16], bool valid, int32_t rpm_x10)
              magnitude / 10, magnitude % 10);
 }
 
-static ImuAttitude attitude;
-static uint32_t imu_poll_at, imu_stream_at;
-static bool imu_stream;
-
-static void print_attitude(uint32_t now)
-{
-    char line[128];
-    if (!attitude.calibrated || !attitude.valid || now - attitude.last_ms > 50u) {
-        snprintf(line, sizeof line, "IMU ATTITUDE INVALID CAL=%u/100\r\n", attitude.calibration_count);
-    } else {
-        snprintf(line, sizeof line,
-                 "IMU ROLL_CDEG=%ld PITCH_CDEG=%ld GYRO_CDPS=%ld,%ld,%ld ACC_USED=%u\r\n",
-                 (long)(attitude.roll_deg * 100.0f), (long)(attitude.pitch_deg * 100.0f),
-                 (long)(attitude.gyro_dps[0] * 100.0f), (long)(attitude.gyro_dps[1] * 100.0f),
-                 (long)(attitude.gyro_dps[2] * 100.0f), (unsigned)attitude.accel_used);
-    }
-    board_print(line);
-}
-
-static void update_attitude(uint32_t now, const BenchInputs *inputs)
-{
-    /* 既存のCAN駆動・停止試験中はブロッキングI2C/UARTを追加しない。 */
-    if (inputs->interlock || test.mode != NORMAL_MODE || bench.action != ACTION_NONE ||
-        driven_qdd >= 0 || stopping_qdd >= 0) {
-        attitude.valid = false;
-        return;
-    }
-    if (now - imu_poll_at < 10u) return;
-    imu_poll_at = now;
-    ImuRaw raw;
-    if (board_read_imu(&raw)) {
-        imu_attitude_update(&attitude, raw.accel, raw.gyro, board_now());
-    } else {
-        attitude.valid = false;
-        if (!attitude.calibrated) imu_attitude_reset(&attitude);
-    }
-    if (imu_stream && now - imu_stream_at >= 100u) {
-        imu_stream_at = now;
-        print_attitude(board_now());
-    }
-}
-
 static void print_status(const BenchInputs *inputs)
 {
     char line[128];
@@ -635,7 +592,6 @@ static void print_status(const BenchInputs *inputs)
              (unsigned)maxon_feedback[1].speed.counts_per_rev, peak[0], peak[1]);
     board_print(line);
     board_print_as5601_status();
-    print_attitude(board_now());
     if (!board_read_imu(&imu)) {
         board_print("IMU unavailable\r\n");
         return;
@@ -657,25 +613,6 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
     }
     if (strcmp(line, "STATUS") == 0) {
         print_status(inputs);
-        return;
-    }
-    if (strcmp(line, "IMU OFF") == 0) {
-        imu_stream = false;
-        board_print("IMU STREAM OFF\r\n");
-        return;
-    }
-    if (strcmp(line, "IMU ON") == 0 || strcmp(line, "IMU CAL") == 0) {
-        if (inputs->interlock || test.mode != NORMAL_MODE) {
-            board_print("STOP AND RELEASE PC0 FOR IMU TEST\r\n");
-            return;
-        }
-        if (strcmp(line, "IMU CAL") == 0) {
-            imu_attitude_reset(&attitude);
-            board_print("IMU CAL: KEEP STILL\r\n");
-        } else {
-            imu_stream = true;
-            board_print("IMU STREAM ON\r\n");
-        }
         return;
     }
     if (strcmp(line, "STATUS MAG") == 0) {
@@ -809,7 +746,6 @@ void app_run(void)
         const BenchOutputs outputs = bench_update(&bench, now, &inputs);
         board_apply(&outputs);
         update_qdd(now, &outputs);
-        update_attitude(now, &inputs);
         if (report_exit && stopping_qdd < 0) {
             report_exit = false;
             board_print("QTEST EXIT / MODE=NORMAL\r\n");
