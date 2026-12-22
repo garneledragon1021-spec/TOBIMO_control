@@ -5,8 +5,8 @@
 #define ACCEL_G_PER_LSB 0.000061f
 #define GYRO_DPS_PER_LSB 0.00875f
 #define RAD_PER_DEG 0.01745329252f
-#define CALIBRATION_SAMPLES 100u
 #define FILTER_TAU_S 0.5f
+#define REFERENCE_X_BIAS_LSB (-122.442f)
 
 static float norm(const float v[3])
 {
@@ -16,6 +16,16 @@ static float norm(const float v[3])
 void imu_attitude_reset(ImuAttitude *state)
 {
     *state = (ImuAttitude){0};
+    state->accel_bias_lsb[0] = REFERENCE_X_BIAS_LSB;
+}
+
+void imu_attitude_calibrate(ImuAttitude *state, bool level)
+{
+    const float bias[3] = {state->accel_bias_lsb[0], state->accel_bias_lsb[1],
+                           state->accel_bias_lsb[2]};
+    imu_attitude_reset(state);
+    for (unsigned i = 0; i < 3; ++i) state->accel_bias_lsb[i] = bias[i];
+    state->level_calibration = level;
 }
 
 void imu_attitude_update(ImuAttitude *state, const int16_t accel[3],
@@ -23,7 +33,8 @@ void imu_attitude_update(ImuAttitude *state, const int16_t accel[3],
 {
     float a[3], rate[3];
     for (unsigned i = 0; i < 3; ++i) {
-        a[i] = accel[i] * ACCEL_G_PER_LSB;
+        state->accel_raw[i] = accel[i];
+        a[i] = (accel[i] - state->accel_bias_lsb[i]) * ACCEL_G_PER_LSB;
         rate[i] = gyro[i] * GYRO_DPS_PER_LSB;
     }
     const float length = norm(a);
@@ -31,21 +42,48 @@ void imu_attitude_update(ImuAttitude *state, const int16_t accel[3],
     const uint32_t elapsed = now_ms - state->last_ms;
     state->last_ms = now_ms;
     if (!state->calibrated) {
-        if (!accel_ok || norm(rate) > 5.0f || elapsed > 50u) {
+        bool stable = true;
+        if (state->calibration_count) {
+            float difference[3];
+            for (unsigned i = 0; i < 3; ++i) difference[i] = a[i] - state->accel_first[i];
+            stable = norm(difference) <= 0.04f;
+        }
+        const bool near_level = fabsf(a[0]) < 0.15f && fabsf(a[1]) < 0.15f && a[2] > 0.85f;
+        if (!accel_ok || !stable || norm(rate) > 5.0f || elapsed > 75u ||
+            (state->level_calibration && !near_level)) {
             state->calibration_count = 0;
-            for (unsigned i = 0; i < 3; ++i) state->bias_sum[i] = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                state->bias_sum[i] = 0;
+                state->accel_sum[i] = 0;
+            }
             return;
         }
-        for (unsigned i = 0; i < 3; ++i) state->bias_sum[i] += rate[i];
-        if (++state->calibration_count < CALIBRATION_SAMPLES) return;
-        for (unsigned i = 0; i < 3; ++i) state->gyro_bias[i] = state->bias_sum[i] / CALIBRATION_SAMPLES;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!state->calibration_count) state->accel_first[i] = a[i];
+            state->bias_sum[i] += rate[i];
+            state->accel_sum[i] += accel[i];
+        }
+        if (++state->calibration_count < IMU_CALIBRATION_SAMPLES) return;
+        for (unsigned i = 0; i < 3; ++i) {
+            state->gyro_bias[i] = state->bias_sum[i] / IMU_CALIBRATION_SAMPLES;
+            if (state->level_calibration) {
+                const float expected_lsb = i == 2 ? 1.0f / ACCEL_G_PER_LSB : 0.0f;
+                state->accel_bias_lsb[i] = state->accel_sum[i] / IMU_CALIBRATION_SAMPLES - expected_lsb;
+                a[i] = (accel[i] - state->accel_bias_lsb[i]) * ACCEL_G_PER_LSB;
+            }
+        }
+        state->level_calibration = false;
         state->calibrated = true;
     }
-    for (unsigned i = 0; i < 3; ++i) state->gyro_dps[i] = rate[i] - state->gyro_bias[i];
-    if (elapsed > 50u) state->valid = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        state->gyro_dps[i] = rate[i] - state->gyro_bias[i];
+        state->accel_g[i] = a[i];
+    }
+    const float corrected_length = norm(a);
+    if (elapsed > 75u) state->valid = false;
     if (!state->valid) {
         if (!accel_ok) return;
-        for (unsigned i = 0; i < 3; ++i) state->gravity[i] = a[i] / length;
+        for (unsigned i = 0; i < 3; ++i) state->gravity[i] = a[i] / corrected_length;
         state->valid = true;
         state->accel_used = true;
     } else if (elapsed) {
@@ -62,7 +100,7 @@ void imu_attitude_update(ImuAttitude *state, const int16_t accel[3],
         const float weight = accel_ok ? dt / (FILTER_TAU_S + dt) : 0.0f;
         for (unsigned i = 0; i < 3; ++i) {
             predicted[i] /= scale;
-            if (accel_ok) predicted[i] += weight * (a[i]/length - predicted[i]);
+            if (accel_ok) predicted[i] += weight * (a[i]/corrected_length - predicted[i]);
         }
         scale = norm(predicted);
         for (unsigned i = 0; i < 3; ++i) state->gravity[i] = predicted[i] / scale;

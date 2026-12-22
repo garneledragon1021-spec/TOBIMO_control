@@ -30,6 +30,8 @@ void board_print(const char *text);
 void board_print_as5601_status(void);
 void board_print_as5601_magnetic(void);
 bool board_read_imu(ImuRaw *imu);
+/* false: bus error, true with ready=false: no new paired sample. */
+bool board_read_imu_fresh(ImuRaw *imu, bool *ready);
 /* FDCAN1の全QDD送信をこの関数に集約する。 */
 bool RobStride_SendFrame(uint8_t motor_id, uint8_t comm_type, const uint8_t data[8]);
 bool board_can_receive(El05Frame *frame);

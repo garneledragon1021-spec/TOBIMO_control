@@ -259,6 +259,17 @@ bool board_read_imu(ImuRaw *imu)
     return imu_address && imu_vector(0x18, imu->gyro) && imu_vector(0x28, imu->accel);
 }
 
+bool board_read_imu_fresh(ImuRaw *imu, bool *ready)
+{
+    uint8_t status = 0;
+    *ready = false;
+    if (!imu_address || HAL_I2C_Mem_Read(&hi2c1, imu_address, 0x17, I2C_MEMADD_SIZE_8BIT,
+                                        &status, 1, 5) != HAL_OK) return false;
+    if ((status & 0x03u) != 0x03u) return true;
+    *ready = board_read_imu(imu);
+    return *ready;
+}
+
 /* 添付版の29ビット拡張ID。下位8ビットだけを左右の送信先で切り替える。 */
 static uint32_t RobStride_MakeExtId(uint8_t comm_type, uint16_t host_id, uint8_t motor_id)
 {

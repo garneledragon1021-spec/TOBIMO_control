@@ -127,6 +127,7 @@ void board_print(const char *text)
 void board_print_as5601_status(void) {}
 void board_print_as5601_magnetic(void) {}
 bool board_read_imu(ImuRaw *imu) { (void)imu; return false; }
+bool board_read_imu_fresh(ImuRaw *imu, bool *ready) { (void)imu; *ready = false; return false; }
 bool board_can_healthy(void) { return true; }
 void board_can_cancel_pending(void) {}
 

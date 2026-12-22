@@ -565,12 +565,16 @@ static void format_rpm(char out[16], bool valid, int32_t rpm_x10)
 static ImuAttitude attitude;
 static uint32_t imu_poll_at, imu_stream_at;
 static bool imu_stream;
+static bool imu_x_active;
+static uint32_t imu_x_at;
+static float imu_x_velocity, imu_x_position;
 
 static void print_attitude(uint32_t now)
 {
     char line[128];
-    if (!attitude.calibrated || !attitude.valid || now - attitude.last_ms > 50u) {
-        snprintf(line, sizeof line, "IMU ATTITUDE INVALID CAL=%u/100\r\n", attitude.calibration_count);
+    if (!attitude.calibrated || !attitude.valid || now - attitude.last_ms > 75u) {
+        snprintf(line, sizeof line, "IMU ATTITUDE INVALID CAL=%u/%u\r\n", attitude.calibration_count,
+                 (unsigned)IMU_CALIBRATION_SAMPLES);
     } else {
         snprintf(line, sizeof line,
                  "IMU ROLL_CDEG=%ld PITCH_CDEG=%ld GYRO_CDPS=%ld,%ld,%ld ACC_USED=%u\r\n",
@@ -579,6 +583,18 @@ static void print_attitude(uint32_t now)
                  (long)(attitude.gyro_dps[2] * 100.0f), (unsigned)attitude.accel_used);
     }
     board_print(line);
+    if (attitude.valid && now - attitude.last_ms <= 75u) {
+        snprintf(line, sizeof line, "IMU ACC_RAW=%d,%d,%d ACC_MG=%ld,%ld,%ld\r\n",
+                 attitude.accel_raw[0], attitude.accel_raw[1], attitude.accel_raw[2],
+                 (long)(attitude.accel_g[0]*1000.0f), (long)(attitude.accel_g[1]*1000.0f),
+                 (long)(attitude.accel_g[2]*1000.0f));
+        board_print(line);
+        if (imu_x_active) {
+            snprintf(line, sizeof line, "IMU X_VEL_MMPS=%ld X_POS_MM=%ld\r\n",
+                     (long)(imu_x_velocity*1000.0f), (long)(imu_x_position*1000.0f));
+            board_print(line);
+        }
+    }
 }
 
 static void update_attitude(uint32_t now, const BenchInputs *inputs)
@@ -587,16 +603,44 @@ static void update_attitude(uint32_t now, const BenchInputs *inputs)
     if (inputs->interlock || test.mode != NORMAL_MODE || bench.action != ACTION_NONE ||
         driven_qdd >= 0 || stopping_qdd >= 0) {
         attitude.valid = false;
+        imu_x_active = false;
         return;
     }
-    if (now - imu_poll_at < 10u) return;
+    if (now - imu_poll_at < IMU_SAMPLE_MS) return;
     imu_poll_at = now;
     ImuRaw raw;
-    if (board_read_imu(&raw)) {
-        imu_attitude_update(&attitude, raw.accel, raw.gyro, board_now());
+    bool ready;
+    if (board_read_imu_fresh(&raw, &ready)) {
+        if (ready) {
+            const uint32_t sampled = board_now();
+            imu_attitude_update(&attitude, raw.accel, raw.gyro, sampled);
+            if (imu_x_active) {
+                const uint32_t elapsed = sampled - imu_x_at;
+                imu_x_at = sampled;
+                if (elapsed > 75u || !attitude.valid ||
+                    attitude.pitch_deg > 3.0f || attitude.pitch_deg < -3.0f ||
+                    attitude.roll_deg > 3.0f || attitude.roll_deg < -3.0f) {
+                    imu_x_active = false;
+                    board_print("IMU X STOP: TILT OR DATA GAP\r\n");
+                } else {
+                    const float dt = elapsed * 0.001f;
+                    imu_x_velocity += attitude.accel_g[0] * 9.80665f * dt;
+                    imu_x_position += imu_x_velocity * dt;
+                    /* Bound conversion to signed millimetres in diagnostic output. */
+                    if (imu_x_position > 2000000.0f || imu_x_position < -2000000.0f ||
+                        imu_x_velocity > 2000000.0f || imu_x_velocity < -2000000.0f) {
+                        imu_x_active = false;
+                    }
+                }
+            }
+        } else if (now - attitude.last_ms > 75u) {
+            attitude.valid = false;
+            imu_x_active = false;
+        }
     } else {
         attitude.valid = false;
-        if (!attitude.calibrated) imu_attitude_reset(&attitude);
+        imu_x_active = false;
+        if (!attitude.calibrated) imu_attitude_calibrate(&attitude, attitude.level_calibration);
     }
     if (imu_stream && now - imu_stream_at >= 100u) {
         imu_stream_at = now;
@@ -661,17 +705,34 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
     }
     if (strcmp(line, "IMU OFF") == 0) {
         imu_stream = false;
+        imu_x_active = false;
         board_print("IMU STREAM OFF\r\n");
         return;
     }
-    if (strcmp(line, "IMU ON") == 0 || strcmp(line, "IMU CAL") == 0) {
+    if (strcmp(line, "IMU ON") == 0 || strcmp(line, "IMU CAL") == 0 ||
+        strcmp(line, "IMU LEVEL") == 0 || strcmp(line, "IMU X") == 0) {
         if (inputs->interlock || test.mode != NORMAL_MODE) {
             board_print("STOP AND RELEASE PC0 FOR IMU TEST\r\n");
             return;
         }
-        if (strcmp(line, "IMU CAL") == 0) {
-            imu_attitude_reset(&attitude);
-            board_print("IMU CAL: KEEP STILL\r\n");
+        if (strcmp(line, "IMU CAL") == 0 || strcmp(line, "IMU LEVEL") == 0) {
+            const bool level = strcmp(line, "IMU LEVEL") == 0;
+            imu_x_active = false;
+            imu_attitude_calibrate(&attitude, level);
+            board_print(level ? "IMU LEVEL: KEEP STILL +Z UP\r\n" : "IMU CAL: KEEP STILL\r\n");
+        } else if (strcmp(line, "IMU X") == 0) {
+            if (!attitude.valid || !attitude.calibrated || now - attitude.last_ms > 75u ||
+                attitude.pitch_deg > 3.0f || attitude.pitch_deg < -3.0f ||
+                attitude.roll_deg > 3.0f || attitude.roll_deg < -3.0f) {
+                board_print("IMU X: CALIBRATE AND LEVEL FIRST\r\n");
+                return;
+            }
+            imu_x_at = now;
+            imu_x_velocity = 0;
+            imu_x_position = 0;
+            imu_x_active = true;
+            imu_stream = true;
+            board_print("IMU X: ZERO / LEVEL TRANSLATION TEST\r\n");
         } else {
             imu_stream = true;
             board_print("IMU STREAM ON\r\n");
@@ -757,7 +818,7 @@ static void handle_line(const char *line, uint32_t now, const BenchInputs *input
         }
         return;
     }
-    board_print("STATUS / IMU ON/OFF/CAL / STATUS MAG (ONE AS5601) / QTEST L/R QCFG CPR ARM STOP WL+ WR+ SL+ SR+ QL+ QR+; use + or -\r\n");
+    board_print("STATUS / IMU ON/OFF/CAL/LEVEL/X / STATUS MAG (ONE AS5601) / QTEST L/R QCFG CPR ARM STOP WL+ WR+ SL+ SR+ QL+ QR+; use + or -\r\n");
 }
 
 static void read_console(uint32_t now, const BenchInputs *inputs)
@@ -794,6 +855,7 @@ void app_run(void)
 {
     app_started = true;
     board_init();
+    imu_attitude_reset(&attitude);
     board_print("TOBIMO STEP2 VER1 / IMU / CSP5 / LPUART1 / STATUS / IMU ON\r\n");
     board_print_as5601_status();
     for (;;) {
